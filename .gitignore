@@ -1,0 +1,16 @@
+# Maxfiy: parollar, kalitlar
+.env
+hisoblar.txt
+.claude/
+
+# Foydalanuvchi ma'lumotlari (rasmlar, zaxiralar)
+media/
+zaxira/
+
+# Muhit va keshlar
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.idea/
+*.log
