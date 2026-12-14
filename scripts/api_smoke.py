@@ -166,17 +166,13 @@ tmp = call("POST", f"/batches/{b['id']}/stage-works", tok["head"], 201,
 call("DELETE", f"/stage-works/{tmp['works'][0]['id']}", tok["head"])
 det = call("GET", f"/batches/{b['id']}", tok["head"])
 
-# ---------- 7. Ombor → sotuvchi ----------
+# ---------- 7. Ombor, tannarx (boshliq) ----------
 call("GET", "/stock", tok["store"])
 call("GET", "/stock/moves", boss)
-iss = call("POST", "/issues", tok["store"], 201, json={"filial_id": 1, "date": TODAY,
-                                                       "items": [{"model_id": m["id"], "qty": 60}]})
-iss2 = call("POST", "/issues", tok["store"], 201, json={"filial_id": 1, "date": TODAY,
-                                                        "items": [{"model_id": m["id"], "qty": 5}]},
-            label="bekor qilish uchun")
-call("DELETE", f"/issues/{iss2['id']}", tok["store"])
-call("GET", "/issues", tok["store"])
-call("GET", f"/issues/{iss['id']}", tok["store"])
+cost_b = call("GET", f"/batches/{b['id']}", boss, label="boshliq: tannarx")["cost"]
+cost_h = call("GET", f"/batches/{b['id']}", tok["head"], label="bosh manager: tannarx yo'q")["cost"]
+ov = call("PUT", f"/batches/{b['id']}/overhead", boss, json={"overhead_uzs": 5000})["cost"]
+call("PUT", f"/batches/{b['id']}/overhead", tok["head"], 403, json={"overhead_uzs": 1}, label="bosh manager → 403")
 call("PUT", f"/seller/prices/{m['id']}", tok["seller"], json={"price": "85000", "currency": "UZS"})
 call("GET", "/seller/stock", tok["seller"], params={"filial_id": 1})
 
@@ -192,7 +188,8 @@ s2 = call("POST", "/sales", tok["seller"], 201, json={"client_id": cl["id"], "da
           label="bekor qilish uchun")
 call("POST", f"/sales/{s2['id']}/cancel", tok["seller"])
 call("GET", "/sales", tok["seller"], params={"status": "active"})
-call("GET", f"/sales/{sale['id']}", tok["seller"])
+seller_view = call("GET", f"/sales/{sale['id']}", tok["seller"], label="sotuvchi: foyda yo'q")
+boss_view = call("GET", f"/sales/{sale['id']}", boss, label="boshliq: foyda bor")
 
 # ---------- 9. Oylik va avans ----------
 adv = call("POST", "/advances", tok["head"], 201, json={"worker_id": w["tikuv"], "amount_uzs": 100000, "date": TODAY})
@@ -212,8 +209,8 @@ pr = call("GET", "/payroll", tok["head"], params={"month": MONTH, "filial_id": 1
 wp = call("GET", f"/payroll/{w['tikuv']}", tok["head"], params={"month": MONTH})
 
 # ---------- 10. Statistika va lenta ----------
-for s in ("overview", "production", "workers", "stock", "sales", "finance"):
-    call("GET", f"/stats/{s}", boss, params={"from": TODAY, "to": TODAY} if s != "stock" else None)
+for s in ("overview", "production", "workers", "stock", "sales", "finance", "profit", "batch-costs"):
+    call("GET", f"/stats/{s}", boss, params={"from": TODAY, "to": TODAY} if s not in ("stock", "batch-costs") else None)
 call("GET", "/activity", boss)
 call("GET", "/activity", tok["head"], label="bosh manager")
 
@@ -242,6 +239,10 @@ print(f"So'rovlar: {len(results)}, xato: {len(bad)}")
 print(f"OpenAPI'dagi amallar: {len(all_ops)}, qamrab olindi: {len(all_ops) - len(missing)}")
 if missing:
     print("Qamrab olinmagan:", missing)
+assert cost_h is None and seller_view["profit_uzs"] is None and boss_view["profit_uzs"] is not None
+print("Tannarx 1 dona: ishlab chiqarish", cost_b["production_unit_uzs"], "+ xarajat", ov["overhead_unit_uzs"], "=",
+      ov["unit_cost_uzs"], "| sotuv foydasi (boshliq):", boss_view["profit_uzs"],
+      "| sotuvchi ko'radimi:", seller_view["profit_uzs"] is not None)
 print("Partiya:", det["code"], det["status"], "| tikuv rate:", tik["works"][0]["rate_uzs"],
       "| sotuv:", sale["total_uzs"], "so'm | 1-filial oylik jami:", pr["totals"]["earned_uzs"],
       "| tikuvchi qoldig'i:", wp["summary"]["closing_uzs"])

@@ -36,6 +36,7 @@ from app.models import (  # noqa: E402
     RawMaterial,
     Sale,
     SaleItem,
+    SaleItemLot,
     StageDefect,
     StageWork,
     StockBalance,
@@ -126,6 +127,14 @@ def build():
                 items.append(dict(sale_id=sid, model_id=random.choice(models).id, filial_id=random.choice((1, 2, 3)), qty=q, price=Decimal(85000),
                                   currency="UZS", price_uzs=85000, amount_uzs=85000 * q, rate_is_fallback=False))
         db.execute(insert(SaleItem), items)
+        done = {}
+        for bid, f, mid in db.execute(text("SELECT id, filial_id, model_id FROM batches WHERE status='done'")).all():
+            done.setdefault((f, mid), []).append(bid)
+        lots = []
+        for iid, f, mid, q in db.execute(text("SELECT id, filial_id, model_id, qty FROM sale_items")).all():
+            if (f, mid) in done:
+                lots.append(dict(sale_item_id=iid, batch_id=random.choice(done[(f, mid)]), qty=q))
+        db.execute(insert(SaleItemLot), lots)
         db.execute(text("UPDATE sales s SET total_uzs = (SELECT SUM(amount_uzs) FROM sale_items WHERE sale_id=s.id)"))
         adv = [dict(worker_id=w.id, amount_uzs=200000, date=days(d)) for ws in workers.values() for w in ws
                for d in range(0, 365, 15)]
@@ -133,8 +142,6 @@ def build():
         for m in models:
             for f in (1, 2, 3):
                 db.add(StockBalance(location="filial", filial_id=f, loc_key=f"F{f}", model_id=m.id, qty=50))
-            for f in (1, 2, 3):
-                db.add(StockBalance(location="seller", filial_id=f, loc_key=f"S{f}", model_id=m.id, qty=10))
         db.commit()
         print(f"Ma'lumot: {len(rows)} partiya, {len(works)} bosqich yozuvi, {len(sids)} sotuv, {len(items)} qator, "
               f"{len(exps)} xarajat, {len(raws)} lot, {len(adv)} avans")
@@ -147,7 +154,7 @@ def measure():
     p = {"from": START.isoformat(), "to": NOW.isoformat()}
     month = NOW.strftime("%Y-%m")
     checks = [("/stats/overview", p), ("/stats/production", p), ("/stats/workers", p), ("/stats/stock", {}),
-              ("/stats/sales", p), ("/stats/finance", p), ("/payroll", {"month": month}),
+              ("/stats/sales", p), ("/stats/finance", p), ("/stats/profit", p), ("/stats/batch-costs", {}), ("/payroll", {"month": month}),
               ("/stats/overview", {**p, "filial_id": 2}), ("/stats/sales", {**p, "filial_id": 2}),
               ("/sales", {**p, "limit": 50}), ("/seller/stock", {}),
               ("/activity", {"limit": 50})]

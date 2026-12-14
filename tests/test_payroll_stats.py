@@ -78,7 +78,6 @@ def test_stats_match_lists(staff):
     produce(a2, 2, 20, "Model B")
     ok(boss.post("/expenses", {"filial_id": 1, "name": "Ip", "amount": "120000", "date": d}), 201)
     ok(boss.post("/expenses", {"filial_id": 2, "name": "Ip", "amount": "5", "currency": "USD", "date": d}), 201)
-    ok(staff["store"].post("/issues", {"filial_id": 1, "date": d, "items": [{"model_id": m["id"], "qty": 20}]}), 201)
     ok(seller.put(f"/seller/prices/{m['id']}", {"price": "50000"}))
     c = ok(seller.post("/clients", {"full_name": "Mijoz"}), 201)
     ok(seller.post("/sales", {"client_id": c["id"], "date": d, "items": [{"model_id": m["id"], "qty": 5}]}), 201)
@@ -122,8 +121,8 @@ def test_stats_match_lists(staff):
     assert any(x["worker_id"] == idle["id"] for x in ok(boss.get("/stats/workers", **period))["idle_active_workers"])
 
     st = ok(boss.get("/stats/stock"))
-    assert st["totals"]["finished_qty"] == 30 and st["totals"]["seller_qty"] == 15
-    assert st["totals"]["raw_kg"] == "16.000"
+    assert st["totals"]["finished_qty"] == 45 and st["totals"]["finished_value_uzs"] > 0
+    assert st["totals"]["raw_kg"] == "196.000"
 
     ss = ok(boss.get("/stats/sales", **period))
     assert ss["totals"]["amount_uzs"] == 250000 == sum(x["amount_uzs"] for x in ss["by_model"])

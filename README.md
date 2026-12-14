@@ -97,10 +97,15 @@ serverdan tashqariga ham ko'chirib turish tavsiya etiladi.
 8. **Kelajakdagi sana** bilan yozuv kiritib bo'lmaydi (422).
 9. **"Yaratgan + boshliq" qoidasi** biznes yozuvlariga qo'llanadi (xomashyo, xarajat, partiya, bosqich yozuvi, brak,
    chiqim, sotuv, avans, oylik). Ma'lumotnomalar (hodim, model, mijoz) — rol ruxsati bo'yicha.
-10. **Sotuvchi zaxirasi filial bo'yicha**: sotuvchi hamma filial mahsulotini sotadi, `GET /seller/stock?filial_id=`
-    bilan faqat bitta filialnikini ko'radi. Sotuv qatorida `filial_id` berilsa — shu filialdan, berilmasa —
-    avtomatik 1-filialdan boshlab. Shu sababli tushum va sodda foyda statistikada filial kesimida ham hisoblanadi.
-    *(Foydalanuvchi qarori, 2026-12-14.)*
+10. **Chiqim yo'q — sotuvchi to'g'ridan-to'g'ri filial omboridan sotadi** (hamma filial mahsulotini;
+    `GET /seller/stock?filial_id=` bilan filtrlaydi). Sotuv qatorida `filial_id` berilsa — shu filialdan, berilmasa —
+    avtomatik 1-filialdan boshlab. Mahsulot partiyalardan FIFO bo'yicha olinadi. *(Foydalanuvchi qarori, 2026-12-14;
+    TZ'dagi `issues` jadvallari va endpointlari olib tashlandi.)*
+19. **Tannarx va sof foyda (faqat boshliq ko'radi)**: 1 dona tannarxi = mato ulushi (partiya matosi puli ÷ bichilgan
+    dona) + har bir bo'limning 1 donaga o'rtacha haqi + boshliq qo'shgan xarajat (`PUT /batches/{id}/overhead`,
+    svet, suv va h.k.). Sof foyda = sotuv summasi − sotilgan partiyalar tannarxi. Boshliq: `GET /batches/{id}` →
+    `cost`, `GET /sales` → `cost_uzs/profit_uzs`, `GET /stats/profit`, `GET /stats/batch-costs`; boshqalarga `null`.
+    Xarajat keyin o'zgarsa, oldingi sotuvlar foydasi ham qayta hisoblanadi. *(Foydalanuvchi qarori, 2026-12-14.)*
 11. **Hodim lavozimi** bosqich yozuvida tekshirilmaydi (hodim boshqa bosqichga yordam berishi mumkin). Faqat filiali
     va faolligi tekshiriladi.
 12. **Idempotency-Key**: `/auth/*` dan tashqari barcha POST'larda. 401 va 5xx javoblar saqlanmaydi (token

@@ -163,6 +163,7 @@ class Batch(Base, Business):
     cut_qty: Mapped[int | None] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(10), default="open", nullable=False)
     note: Mapped[str | None] = mapped_column(String(500))
+    overhead_uzs: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0", nullable=False)
     materials: Mapped[list["BatchMaterial"]] = relationship(lazy="selectin")
 
 
@@ -196,8 +197,8 @@ class StageDefect(Base, Business):
 
 
 class StockBalance(Base, Timestamps):
-    """location: filial | seller. loc_key: 'F<filial_id>' (filial ombori) yoki 'S<filial_id>' (sotuvchi zaxirasi,
-    qaysi filialdan kelgani bo'yicha)."""
+    """Filial omboridagi tayyor mahsulot qoldig'i (location = "filial", loc_key = "F<filial_id>").
+    Sotuvchi shu ombordan to'g'ridan-to'g'ri sotadi."""
     __tablename__ = "stock_balances"
     __table_args__ = (UniqueConstraint("loc_key", "model_id", name="uq_stock_loc_model"),)
     location: Mapped[str] = mapped_column(String(10), nullable=False)
@@ -218,21 +219,6 @@ class StockMove(Base, Timestamps):
     ref_id: Mapped[int | None] = mapped_column(Integer)
     date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
-
-
-class Issue(Base, Business):
-    __tablename__ = "issues"
-    filial_id: Mapped[int] = mapped_column(ForeignKey("filials.id"), nullable=False, index=True)
-    date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
-    note: Mapped[str | None] = mapped_column(String(500))
-    items: Mapped[list["IssueItem"]] = relationship(lazy="selectin")
-
-
-class IssueItem(Base, Timestamps):
-    __tablename__ = "issue_items"
-    issue_id: Mapped[int] = mapped_column(ForeignKey("issues.id"), nullable=False, index=True)
-    model_id: Mapped[int] = mapped_column(ForeignKey("models.id"), nullable=False)
-    qty: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class SellerPrice(Base, Timestamps):
@@ -274,6 +260,14 @@ class SaleItem(Base, Timestamps):
     rate_is_fallback: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     price_uzs: Mapped[int] = mapped_column(BigInteger, nullable=False)
     amount_uzs: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class SaleItemLot(Base, Timestamps):
+    """Sotuv qatori qaysi partiya(lar)dan olingani (FIFO) — tannarx va foyda shu bo'yicha hisoblanadi."""
+    __tablename__ = "sale_item_lots"
+    sale_item_id: Mapped[int] = mapped_column(ForeignKey("sale_items.id"), nullable=False, index=True)
+    batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id"), nullable=False, index=True)
+    qty: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class Advance(Base, Business):

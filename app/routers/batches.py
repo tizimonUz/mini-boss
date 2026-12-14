@@ -11,7 +11,7 @@ from app import audit
 from app.config import now
 from app.db import get_db
 from app.deps import Page, Period, access, not_future
-from app.errors import conflict, insufficient, not_found, validation
+from app.errors import conflict, forbidden, insufficient, not_found, validation
 from app.models import (
     STAGE_NAMES,
     Batch,
@@ -34,10 +34,12 @@ from app.schemas import (
     Out,
     PageOut,
     Qty,
+    Som,
     StageCode,
     TkDateTime,
 )
 from app.services import stock
+from app.services.costing import BatchCost, batch_costs
 from app.services.production import Chain, load_chain, lock_batch, refresh_batch
 
 router = APIRouter(tags=["Ishlab chiqarish: partiya, bosqichlar, brak"])
@@ -149,10 +151,39 @@ class BatchOut(Out):
     created_at: TkDateTime
 
 
+class StageCostOut(Out):
+    stage: StageCode
+    name: str
+    qty: int
+    amount_uzs: int
+    unit_uzs: int = Field(description="1 dona uchun o'rtacha haq")
+
+
+class CostOut(Out):
+    """Tannarx — faqat boshliqqa ko'rinadi."""
+    material_uzs: int = Field(description="Partiyaga ketgan mato puli")
+    cut_qty: int
+    material_unit_uzs: int = Field(description="1 donaga mato ulushi")
+    stages: list[StageCostOut]
+    wages_unit_uzs: int = Field(description="1 donaga barcha bo'limlar haqi")
+    production_unit_uzs: int = Field(description="Matodan tayyor mahsulotgacha 1 dona")
+    overhead_unit_uzs: int = Field(description="Boshliq qo'shgan xarajat (svet, suv...) 1 dona uchun")
+    unit_cost_uzs: int = Field(description="Tannarx 1 dona = ishlab chiqarish + qo'shimcha xarajat")
+    produced_qty: int
+    sold_qty: int
+    available_qty: int
+
+
 class BatchDetail(BatchOut):
     stages: list[StageState]
     works: list[WorkOut]
     defects: list[DefectOut]
+    cost: CostOut | None = Field(None, description="Tannarx (faqat boshliqqa, boshqalarga null)")
+
+
+class OverheadIn(In):
+    overhead_uzs: Som = Field(description="1 dona uchun qo'shimcha xarajat (svet, suv, ijara...), so'mda")
+    model_config = {"json_schema_extra": {"examples": [{"overhead_uzs": 50000}]}}
 
 
 class StageWorksOut(Out):
@@ -199,7 +230,15 @@ def _work_out(w: StageWork, names: dict[int, str]) -> WorkOut:
     return out
 
 
-def batch_detail(db: Session, b: Batch, chain: Chain | None = None) -> BatchDetail:
+def cost_out(c: BatchCost) -> CostOut:
+    return CostOut(material_uzs=c.material_uzs, cut_qty=c.cut_qty, material_unit_uzs=c.material_unit,
+                   stages=[StageCostOut(name=STAGE_NAMES[x["stage"]], **x) for x in c.stages],
+                   wages_unit_uzs=c.wages_unit, production_unit_uzs=c.production_unit,
+                   overhead_unit_uzs=c.overhead_unit, unit_cost_uzs=c.unit_cost, produced_qty=c.produced_qty,
+                   sold_qty=c.sold_qty, available_qty=c.available_qty)
+
+
+def batch_detail(db: Session, b: Batch, chain: Chain | None = None, show_cost: bool = False) -> BatchDetail:
     m = _model(db, b.model_id)
     chain = chain or load_chain(db, b, m)
     base = batch_out(db, b)
@@ -213,8 +252,18 @@ def batch_detail(db: Session, b: Batch, chain: Chain | None = None) -> BatchDeta
     names = dict(db.execute(select(Worker.id, Worker.full_name).where(Worker.id.in_(ids))).all()) if ids else {}
     defects = db.scalars(select(StageDefect).where(StageDefect.batch_id == b.id, StageDefect.deleted_at.is_(None))
                          .order_by(StageDefect.date, StageDefect.id)).all()
+    cost = cost_out(batch_costs(db, [b])[b.id]) if show_cost else None
     return BatchDetail(**base.model_dump(), stages=stages, works=[_work_out(w, names) for w in works],
-                       defects=[DefectOut.model_validate(d) for d in defects])
+                       defects=[DefectOut.model_validate(d) for d in defects], cost=cost)
+
+
+def _check_batch_unsold(db: Session, b: Batch, remove: int) -> None:
+    """Upakovkani kamaytirish: shu partiyadan sotilmagan qism yetishi kerak."""
+    c = batch_costs(db, [b])[b.id]
+    if c.available_qty < remove:
+        e = insufficient(c.available_qty, remove, "dona")
+        e.message = f"Partiya {b.code}: sotilgan mahsulotni kamaytirib bo'lmaydi. {e.message}"
+        raise e
 
 
 def _get_batch(db: Session, batch_id: int) -> Batch:
@@ -307,7 +356,7 @@ def create_batch(data: BatchIn, acc: Access = Depends(access("batches")), db: Se
     audit.log(db, acc.user, "create", "batch", b.id, f"Partiya ochdi: {b.code}, {audit.kg(total)} kg xomashyo",
               after=audit.snap(b, {"materials": {str(k): str(v) for k, v in need.items()}}), filial_id=b.filial_id)
     db.commit()
-    return batch_detail(db, b)
+    return batch_detail(db, b, show_cost=acc.user.role == "boss")
 
 
 @router.get("/batches/{batch_id}", response_model=BatchDetail, summary="Partiya va bosqichlar holati",
@@ -315,7 +364,25 @@ def create_batch(data: BatchIn, acc: Access = Depends(access("batches")), db: Se
 def read_batch(batch_id: int, acc: Access = Depends(access("batches")), db: Session = Depends(get_db)):
     b = _get_batch(db, batch_id)
     acc.check_read(b.filial_id)
-    return batch_detail(db, b)
+    return batch_detail(db, b, show_cost=acc.user.role == "boss")
+
+
+@router.put("/batches/{batch_id}/overhead", response_model=BatchDetail,
+            summary="Qo'shimcha xarajat (faqat boshliq)",
+            description="Boshliq partiyaning 1 dona mahsulotiga svet, suv va boshqa xarajatlarni qo'shadi. "
+                        "Tannarx = ishlab chiqarish (mato + bo'limlar) + shu summa. Shu partiyadan oldin qilingan "
+                        "sotuvlarning foydasi ham yangi tannarx bo'yicha qayta hisoblanadi.")
+def set_overhead(batch_id: int, data: OverheadIn, acc: Access = Depends(access("batches")),
+                 db: Session = Depends(get_db)):
+    if acc.user.role != "boss":
+        raise forbidden("Tannarxni faqat boshliq o'zgartiradi")
+    b = lock_batch(db, batch_id)
+    before = audit.snap(b)
+    b.overhead_uzs = data.overhead_uzs
+    audit.log(db, acc.user, "update", "batch", b.id, f"Qo'shimcha xarajat: {b.code} — 1 dona uchun "
+              f"{audit.som(b.overhead_uzs)} so'm", before=before, after=audit.snap(b), filial_id=b.filial_id)
+    db.commit()
+    return batch_detail(db, b, show_cost=True)
 
 
 @router.patch("/batches/{batch_id}", response_model=BatchDetail, summary="Partiya modelini yoki izohini o'zgartirish",
@@ -347,7 +414,7 @@ def patch_batch(batch_id: int, data: BatchPatch, acc: Access = Depends(access("b
     audit.log(db, acc.user, "update", "batch", b.id, f"Partiyani tahrirladi: {b.code}", before=before,
               after=audit.snap(b), filial_id=b.filial_id)
     db.commit()
-    return batch_detail(db, b)
+    return batch_detail(db, b, show_cost=acc.user.role == "boss")
 
 
 @router.delete("/batches/{batch_id}", summary="Partiyani o'chirish",
@@ -433,7 +500,7 @@ def add_stage_works(batch_id: int, data: StageWorksIn, acc: Access = Depends(acc
                   f"{STAGE_NAMES[sw.stage]}: {names[sw.worker_id]} — {sw.qty} dona ({b.code})",
                   after=audit.snap(sw), filial_id=b.filial_id)
     db.commit()
-    return StageWorksOut(works=[_work_out(sw, names) for sw in created], batch=batch_detail(db, b, chain))
+    return StageWorksOut(works=[_work_out(sw, names) for sw in created], batch=batch_detail(db, b, chain, show_cost=acc.user.role == "boss"))
 
 
 @router.get("/stage-works", response_model=PageOut[WorkOut], summary="Bosqich yozuvlari ro'yxati",
@@ -500,6 +567,8 @@ def patch_stage_work(work_id: int, data: StageWorkPatch, acc: Access = Depends(a
         chain.done[sw.stage] = chain.done.get(sw.stage, 0) + delta
         chain.check()
         if sw.stage == "upakovka" and m is not None:
+            if delta < 0:
+                _check_batch_unsold(db, b, -delta)
             stock.move(db, acc.user, "filial", b.filial_id, m.id, delta, "production", sw.id, sw.date)
         sw.qty = fields["qty"]
         sw.amount_uzs = sw.rate_uzs * sw.qty
@@ -522,6 +591,7 @@ def delete_stage_work(work_id: int, acc: Access = Depends(access("batches")), db
     chain.done[sw.stage] = chain.done.get(sw.stage, 0) - sw.qty
     chain.check()
     if sw.stage == "upakovka" and m is not None:
+        _check_batch_unsold(db, b, sw.qty)
         stock.move(db, acc.user, "filial", b.filial_id, m.id, -sw.qty, "production", sw.id, sw.date)
     before = audit.snap(sw)
     sw.deleted_at = now()

@@ -19,7 +19,6 @@ MATRIX: dict[str, dict[str, str]] = {
     "models": {"boss": ALL, "head_manager": ALL, "assistant_manager": ALL, "storekeeper": READ, "seller": READ},
     "batches": {"boss": ALL, "head_manager": OWN_READ, "assistant_manager": OWN},
     "stock": {"boss": ALL, "head_manager": READ, "assistant_manager": OWN, "storekeeper": OWN},
-    "issues": {"boss": ALL, "assistant_manager": OWN, "storekeeper": OWN},
     "sales": {"boss": ALL, "seller": ALL},
     "payroll": {"boss": ALL, "head_manager": OWN_READ, "assistant_manager": OWN},
     "stats": {"boss": ALL},

@@ -60,7 +60,7 @@ def test_full_chain(boss, shop):
     assert d["status"] == "done"
     assert all(s["waiting"] in (0, None) for s in d["stages"])
     stock = ok(boss.get("/stock", filial_id=1))
-    assert stock == [{"location": "filial", "filial_id": 1, "model_id": m["id"], "model_name": "Futbolka", "qty": 98}]
+    assert stock == [{"filial_id": 1, "model_id": m["id"], "model_name": "Futbolka", "qty": 98}]
     moves = ok(boss.get("/stock/moves", reason="production"))
     assert moves["total"] == 3 and sum(x["qty_delta"] for x in moves["items"]) == 98
 
@@ -140,9 +140,12 @@ def test_upakovka_edit_changes_stock(boss, staff):
     up = ok(work(boss, b["id"], "upakovka", 20, wu["id"]), 201)["works"][0]
     ok(boss.patch(f"/stage-works/{up['id']}", {"qty": 15}))
     assert ok(boss.get("/stock", filial_id=1))[0]["qty"] == 15
-    ok(staff["store"].post("/issues", {"filial_id": 1, "date": d0(), "items": [{"model_id": m["id"], "qty": 10}]}), 201)
+    ok(staff["seller"].put(f"/seller/prices/{m['id']}", {"price": "1000"}))
+    c = ok(staff["seller"].post("/clients", {"full_name": "M"}), 201)
+    ok(staff["seller"].post("/sales", {"client_id": c["id"], "date": d0(),
+                                       "items": [{"model_id": m["id"], "qty": 10}]}), 201)
     e = err(boss.delete(f"/stage-works/{up['id']}"), 409, "INSUFFICIENT_STOCK")
-    assert e["message"] == "Qoldiq yetarli emas: 5 dona bor, 15 dona so'raldi"
+    assert e["message"].endswith("Qoldiq yetarli emas: 5 dona bor, 15 dona so'raldi")
     ok(boss.patch(f"/stage-works/{up['id']}", {"qty": 12}))
     assert ok(boss.get("/stock", filial_id=1))[0]["qty"] == 2
 

@@ -36,6 +36,7 @@ from app.models import (
 )
 from app.perms import Access
 from app.schemas import Out, PageOut, TkDateTime
+from app.services.costing import batch_costs, lot_costs
 from app.services.production import Chain, enabled_stages
 
 router = APIRouter(prefix="/stats", tags=["Statistika"])
@@ -85,12 +86,26 @@ def _sales_totals(db: Session, per: Period, filial_id: int | None = None) -> tup
     return _i(row[0]), _i(row[1]), _i(row[2])
 
 
+def _sold_costs(db: Session, per: Period, filial_id: int | None = None) -> list[tuple[tuple, int]]:
+    """Faol sotuv qatorlari va har birining tannarxi: [((item_id, filial_id, model_id, qty, amount, date, sale_id),
+    tannarx)]."""
+    s = _sold(per, filial_id).subquery()
+    rows = db.execute(select(s.c.id, s.c.filial_id, s.c.model_id, s.c.qty, s.c.amount_uzs, s.c.date,
+                             s.c.sale_id)).all()
+    costs = lot_costs(db, items_subq=s)
+    return [(tuple(r), costs.get(r[0], 0)) for r in rows]
+
+
 @router.get("/overview", summary="Umumiy ko'rsatkichlar (filial kesimida)",
-            description="Ishlab chiqarilgan dona (upakovka); sotilgan dona va tushum; xomashyo xaridi; xarajatlar; "
-                        "hisoblangan ish haqi; sodda foyda = tushum − xomashyo − xarajat − ish haqi (kassa usuli).")
+            description="Ishlab chiqarilgan dona (upakovka); sotilgan dona va tushum; sotilgan mahsulot tannarxi va "
+                        "sof foyda (tushum − tannarx); xomashyo xaridi; xarajatlar; hisoblangan ish haqi; sodda foyda "
+                        "(kassa usuli) = tushum − xomashyo − xarajat − ish haqi.")
 def overview(per: Period = Depends(), filial_id: int | None = None, _: Access = Depends(access("stats")),
              db: Session = Depends(get_db)):
     rows = []
+    cogs_by_filial: dict[int, int] = {}
+    for r, c in _sold_costs(db, per, filial_id):
+        cogs_by_filial[r[1]] = cogs_by_filial.get(r[1], 0) + c
     for f in _filials(db, filial_id):
         w = _works(per, f.id).subquery()
         produced = _i(db.scalar(select(func.sum(w.c.qty)).where(w.c.stage == "upakovka")))
@@ -100,11 +115,13 @@ def overview(per: Period = Depends(), filial_id: int | None = None, _: Access = 
         exp = _i(db.scalar(_range(select(func.sum(Expense.amount_uzs)).where(
             Expense.deleted_at.is_(None), Expense.filial_id == f.id), Expense.date, per)))
         revenue, sold, _n = _sales_totals(db, per, f.id)
+        cogs = cogs_by_filial.get(f.id, 0)
         rows.append({"filial_id": f.id, "filial_name": f.name, "produced_qty": produced, "sold_qty": sold,
-                     "revenue_uzs": revenue, "raw_purchase_uzs": raw, "expenses_uzs": exp, "wages_uzs": wages,
+                     "revenue_uzs": revenue, "cost_of_goods_uzs": cogs, "net_profit_uzs": revenue - cogs,
+                     "raw_purchase_uzs": raw, "expenses_uzs": exp, "wages_uzs": wages,
                      "simple_profit_uzs": revenue - raw - exp - wages})
-    keys = ("produced_qty", "sold_qty", "revenue_uzs", "raw_purchase_uzs", "expenses_uzs", "wages_uzs",
-            "simple_profit_uzs")
+    keys = ("produced_qty", "sold_qty", "revenue_uzs", "cost_of_goods_uzs", "net_profit_uzs", "raw_purchase_uzs",
+            "expenses_uzs", "wages_uzs", "simple_profit_uzs")
     totals: dict = {k: sum(r[k] for r in rows) for k in keys}
     totals["sales_count"] = _sales_totals(db, per, filial_id)[2]
     return {"from": per.from_, "to": per.to, "filial_id": filial_id, "by_filial": rows, "totals": totals}
@@ -243,7 +260,7 @@ def workers_stats(per: Period = Depends(), filial_id: int | None = None, _: Acce
 
 @router.get("/stock", summary="Qoldiqlar (hozirgi holat)",
             description="Xomashyo qoldig'i (kg va so'm; so'm = jami × qoldiq/kg); tayyor mahsulot qoldig'i; "
-                        "sotuvchi zaxirasi (qaysi filialdan kelgani bo'yicha). Guruhlash: filial, model.")
+                        "filial omboridagi tayyor mahsulot (dona va tannarx bo'yicha qiymati). Guruhlash: filial, model.")
 def stock_stats(filial_id: int | None = None, _: Access = Depends(access("stats")), db: Session = Depends(get_db)):
     raw_rows = []
     for f in _filials(db, filial_id):
@@ -259,16 +276,91 @@ def stock_stats(filial_id: int | None = None, _: Access = Depends(access("stats"
         fs = fs.where(StockBalance.filial_id == filial_id)
     finished = [{"filial_id": a, "model_id": b, "model_name": c, "qty": d}
                 for a, b, c, d in db.execute(fs.order_by(StockBalance.filial_id, Model.name))]
-    ss = (select(StockBalance.filial_id, StockBalance.model_id, Model.name, StockBalance.qty)
-          .join(Model, Model.id == StockBalance.model_id).where(StockBalance.location == "seller", StockBalance.qty > 0))
+    # ombordagi tayyor mahsulot qiymati tannarx bo'yicha (partiyalardagi qolgan × partiya tannarxi)
+    bq = select(Batch).where(Batch.deleted_at.is_(None), Batch.model_id.is_not(None))
     if filial_id is not None:
-        ss = ss.where(StockBalance.filial_id == filial_id)
-    seller = [{"filial_id": a, "model_id": b, "model_name": c, "qty": d}
-              for a, b, c, d in db.execute(ss.order_by(StockBalance.filial_id, Model.name))]
-    return {"filial_id": filial_id, "raw_materials": raw_rows, "finished": finished, "seller": seller,
+        bq = bq.where(Batch.filial_id == filial_id)
+    value: dict[tuple[int, int], int] = {}
+    batches = list(db.scalars(bq))
+    costs = batch_costs(db, batches)
+    for b in batches:
+        c = costs[b.id]
+        if c.available_qty > 0:
+            key = (b.filial_id, b.model_id)
+            value[key] = value.get(key, 0) + c.available_qty * c.unit_cost
+    for r in finished:
+        r["value_uzs"] = value.get((r["filial_id"], r["model_id"]), 0)
+        r["avg_cost_uzs"] = round(r["value_uzs"] / r["qty"]) if r["qty"] else 0
+    return {"filial_id": filial_id, "raw_materials": raw_rows, "finished": finished,
             "totals": {"raw_kg": str(sum((Decimal(r["remaining_kg"]) for r in raw_rows), Decimal("0"))),
                        "raw_uzs": sum(r["remaining_uzs"] for r in raw_rows),
-                       "finished_qty": sum(r["qty"] for r in finished), "seller_qty": sum(r["qty"] for r in seller)}}
+                       "finished_qty": sum(r["qty"] for r in finished),
+                       "finished_value_uzs": sum(r["value_uzs"] for r in finished)}}
+
+
+@router.get("/profit", summary="Sof foyda (sotuv − tannarx)",
+            description="Faqat boshliq. Har bir sotilgan mahsulot: sotuv narxi, tannarxi (mato + bo'limlar + qo'shimcha "
+                        "xarajat) va sof foyda. Umumiy jami va model, filial, kun kesimida.")
+def profit(per: Period = Depends(), filial_id: int | None = None, _: Access = Depends(access("stats")),
+           db: Session = Depends(get_db)):
+    rows = _sold_costs(db, per, filial_id)
+    names = dict(db.execute(select(Model.id, Model.name)).all())
+    fnames = dict(db.execute(select(Filial.id, Filial.name)).all())
+
+    def group(key_fn, label_fn) -> list[dict]:
+        g: dict = {}
+        for (_iid, fid, mid, qty, amount, d, _sid), cost in rows:
+            k = key_fn(fid, mid, d)
+            x = g.setdefault(k, {**label_fn(k), "qty": 0, "revenue_uzs": 0, "cost_uzs": 0, "profit_uzs": 0})
+            x["qty"] += qty
+            x["revenue_uzs"] += amount
+            x["cost_uzs"] += cost
+            x["profit_uzs"] += amount - cost
+        out = [g[k] for k in sorted(g)]
+        for x in out:
+            x["avg_price_uzs"] = round(x["revenue_uzs"] / x["qty"]) if x["qty"] else 0
+            x["avg_cost_uzs"] = round(x["cost_uzs"] / x["qty"]) if x["qty"] else 0
+        return out
+
+    by_model = sorted(group(lambda f, m, d: m, lambda m: {"model_id": m, "model_name": names.get(m)}),
+                      key=lambda x: -x["profit_uzs"])
+    by_filial = group(lambda f, m, d: f, lambda f: {"filial_id": f, "filial_name": fnames.get(f)})
+    by_day = group(lambda f, m, d: d, lambda d: {"date": d})
+    revenue = sum(r[0][4] for r in rows)
+    cost = sum(c for _, c in rows)
+    return {"from": per.from_, "to": per.to, "filial_id": filial_id,
+            "totals": {"qty": sum(r[0][3] for r in rows), "revenue_uzs": revenue, "cost_uzs": cost,
+                       "profit_uzs": revenue - cost,
+                       "margin_percent": round((revenue - cost) * 100 / revenue, 1) if revenue else 0},
+            "by_model": by_model, "by_filial": by_filial, "by_day": by_day}
+
+
+@router.get("/batch-costs", summary="Partiyalar tannarxi",
+            description="Faqat boshliq. Har bir partiya: 1 dona mato ulushi, bo'limlar haqi, ishlab chiqarish tannarxi, "
+                        "qo'shimcha xarajat (PUT /batches/{id}/overhead) va yakuniy tannarx; ishlab chiqarilgan, "
+                        "sotilgan va omborda qolgan dona. in_stock=true — faqat omborda mahsuloti borlar.")
+def batch_cost_list(filial_id: int | None = None, model_id: int | None = None, in_stock: bool | None = None,
+                    _: Access = Depends(access("stats")), db: Session = Depends(get_db)):
+    bq = select(Batch).where(Batch.deleted_at.is_(None), Batch.model_id.is_not(None))
+    if filial_id is not None:
+        bq = bq.where(Batch.filial_id == filial_id)
+    if model_id is not None:
+        bq = bq.where(Batch.model_id == model_id)
+    batches = list(db.scalars(bq.order_by(Batch.id.desc())))
+    costs = batch_costs(db, batches)
+    names = dict(db.execute(select(Model.id, Model.name)).all())
+    out = []
+    for b in batches:
+        c = costs[b.id]
+        if in_stock and c.available_qty <= 0:
+            continue
+        out.append({"batch_id": b.id, "code": b.code, "filial_id": b.filial_id, "model_id": b.model_id,
+                    "model_name": names.get(b.model_id), "status": b.status, "cut_qty": c.cut_qty,
+                    "material_unit_uzs": c.material_unit, "wages_unit_uzs": c.wages_unit,
+                    "production_unit_uzs": c.production_unit, "overhead_unit_uzs": c.overhead_unit,
+                    "unit_cost_uzs": c.unit_cost, "produced_qty": c.produced_qty, "sold_qty": c.sold_qty,
+                    "available_qty": c.available_qty})
+    return out
 
 
 @router.get("/sales", summary="Sotuv", description="Sotilgan dona va summa (faqat faol sotuvlar). "

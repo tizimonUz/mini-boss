@@ -18,7 +18,6 @@ from app.models import (
     ALWAYS_ON,
     STAGES,
     Batch,
-    IssueItem,
     Model,
     ModelPart,
     ModelStage,
@@ -160,7 +159,6 @@ def model_is_used(db: Session, model_id: int) -> bool:
         exists().where(Batch.model_id == model_id, Batch.deleted_at.is_(None)),
         exists().where(StockBalance.model_id == model_id, StockBalance.qty != 0),
         exists().where(SaleItem.model_id == model_id),
-        exists().where(IssueItem.model_id == model_id),
         exists().where(SellerPrice.model_id == model_id),
     ]
     return any(db.scalar(select(c)) for c in checks)

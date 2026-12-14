@@ -8,9 +8,8 @@ FORBIDDEN = {
         ("post", "/raw-materials", lambda: {"filial_id": 1, "name": "X", "weight_kg": "1", "price_per_kg": "1",
                                             "date": d0()}),
         ("post", "/expenses", lambda: {"filial_id": 1, "name": "X", "amount": "1", "date": d0()}),
-        ("post", "/issues", lambda: {"filial_id": 1, "date": d0(), "items": [{"model_id": 1, "qty": 1}]}),
-        ("get", "/issues", None),
         ("get", "/seller/stock", None),
+        ("get", "/stats/profit", None),
         ("get", "/clients", None),
         ("get", "/sales", None),
         ("put", "/seller/prices/1", lambda: {"price": "100", "currency": "UZS"}),
@@ -30,7 +29,8 @@ FORBIDDEN = {
     "seller": [
         ("get", "/raw-materials", None), ("get", "/expenses", None), ("get", "/workers", None),
         ("post", "/models", lambda: {"name": "X"}), ("get", "/batches", None), ("get", "/stock", None),
-        ("get", "/issues", None), ("get", "/payroll?month=2026-12", None), ("get", "/stats/sales", None),
+        ("get", "/stock", None), ("get", "/payroll?month=2026-12", None), ("get", "/stats/sales", None),
+        ("get", "/stats/profit", None), ("get", "/stats/batch-costs", None),
         ("get", "/activity", None), ("get", "/stock/moves", None),
     ],
 }
@@ -93,7 +93,6 @@ def test_storekeeper_scope(staff):
     ok(store.post("/expenses", {"filial_id": 1, "name": "Ip", "amount": "1000", "date": d0()}), 201)
     err(store.get("/expenses", filial_id=2), 403)
     assert ok(store.get("/stock")) == []
-    assert ok(store.get("/issues"))["total"] == 0
 
 
 def test_activity_feed(staff):

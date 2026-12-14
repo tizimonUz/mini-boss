@@ -1,4 +1,8 @@
-"""Tayyor mahsulot ombori, sotuvchiga chiqarish, sotuvchi narxi, mijozlar va sotuv."""
+"""Tayyor mahsulot ombori, sotuvchi narxi, mijozlar va sotuv.
+
+Sotuvchi chiqimsiz, to'g'ridan-to'g'ri filial omboridan sotadi (hamma filial mahsulotini). Sotuvda mahsulot
+partiyalardan FIFO bo'yicha olinadi; tannarx va foyda faqat boshliqqa ko'rinadi.
+"""
 from datetime import date
 
 from fastapi import APIRouter, Depends, Query
@@ -11,16 +15,17 @@ from app.config import now
 from app.currency import check_amount, get_rate, round_som
 from app.db import get_db
 from app.deps import Page, Period, access, not_future
-from app.errors import conflict, forbidden, insufficient, not_found, validation
+from app.errors import conflict, insufficient, not_found, validation
 from app.models import (
+    Batch,
     Client,
     Filial,
-    Issue,
-    IssueItem,
     Model,
     Sale,
     SaleItem,
+    SaleItemLot,
     SellerPrice,
+    StageWork,
     StockBalance,
     StockMove,
 )
@@ -40,14 +45,14 @@ from app.schemas import (
     TkDateTime,
 )
 from app.services import stock
+from app.services.costing import lot_costs, sold_by_batch
 
 router = APIRouter(tags=["Ombor va sotuv"])
 
 
 # ---------- sxemalar ----------
 class StockRow(Out):
-    location: str
-    filial_id: int | None
+    filial_id: int
     model_id: int
     model_name: str
     qty: int
@@ -55,7 +60,6 @@ class StockRow(Out):
 
 class MoveOut(Out):
     id: int
-    location: str
     filial_id: int | None
     model_id: int
     model_name: str | None = None
@@ -67,41 +71,10 @@ class MoveOut(Out):
     created_at: TkDateTime
 
 
-class ItemIn(In):
-    model_id: int
-    qty: Qty
-
-
-class IssueIn(In):
-    filial_id: int
-    date: date
-    items: list[ItemIn] = Field(min_length=1, max_length=100)
-    note: Note | None = None
-    model_config = {"json_schema_extra": {"examples": [{
-        "filial_id": 2, "date": "2026-12-14", "items": [{"model_id": 3, "qty": 40}], "note": "Bozorga"}]}}
-
-
-class IssueItemOut(Out):
-    model_id: int
-    model_name: str | None = None
-    qty: int
-
-
-class IssueOut(Out):
-    id: int
-    filial_id: int
-    date: date
-    note: str | None
-    items: list[IssueItemOut]
-    total_qty: int
-    created_by: int | None
-    created_at: TkDateTime
-
-
 class PriceIn(In):
     price: Money
     currency: Currency = "UZS"
-    model_config = {"json_schema_extra": {"examples": [{"price": "85000", "currency": "UZS"}]}}
+    model_config = {"json_schema_extra": {"examples": [{"price": "300000", "currency": "UZS"}]}}
 
 
 class FilialQty(Out):
@@ -113,8 +86,8 @@ class SellerStockRow(Out):
     model_id: int
     model_name: str
     thumb_url: str | None
-    qty: int = Field(description="Jami (filtr bo'lsa — shu filialdan kelgani)")
-    by_filial: list[FilialQty] = Field(description="Qaysi filialdan nechta")
+    qty: int = Field(description="Jami (filtr bo'lsa — shu filial omborida)")
+    by_filial: list[FilialQty] = Field(description="Qaysi filial omborida nechta")
     price: MoneyOut | None
     currency: str | None
 
@@ -150,7 +123,7 @@ class ClientOut(Out):
 class SaleItemIn(In):
     model_id: int
     qty: Qty
-    filial_id: int | None = Field(None, description="Qaysi filial mahsuloti. Berilmasa — avtomatik "
+    filial_id: int | None = Field(None, description="Qaysi filial omboridan. Berilmasa — avtomatik "
                                                     "(1-filialdan boshlab, qoldig'i borlaridan)")
     price: Money | None = Field(None, description="Berilmasa sotuvchi narxi olinadi")
     currency: Currency | None = None
@@ -168,6 +141,7 @@ class SaleIn(In):
 
 
 class SaleItemOut(Out):
+    id: int
     model_id: int
     model_name: str | None = None
     filial_id: int
@@ -178,6 +152,8 @@ class SaleItemOut(Out):
     rate_is_fallback: bool
     price_uzs: int
     amount_uzs: int
+    cost_uzs: int | None = Field(None, description="Tannarx (faqat boshliqqa)")
+    profit_uzs: int | None = Field(None, description="Sof foyda = summa − tannarx (faqat boshliqqa)")
 
 
 class SaleOut(Out):
@@ -189,6 +165,8 @@ class SaleOut(Out):
     status: str
     note: str | None
     items: list[SaleItemOut]
+    cost_uzs: int | None = Field(None, description="Tannarx (faqat boshliqqa)")
+    profit_uzs: int | None = Field(None, description="Sof foyda (faqat boshliqqa)")
     created_by: int | None
     created_at: TkDateTime
     cancelled_at: TkDateTime | None
@@ -208,68 +186,66 @@ def _model_exists(db: Session, model_id: int) -> Model:
     return m
 
 
-def _merge(items) -> dict[int, int]:
-    out: dict[int, int] = {}
-    for it in items:
-        out[it.model_id] = out.get(it.model_id, 0) + it.qty
+def sales_out(db: Session, sales: list[Sale], show_cost: bool) -> list[SaleOut]:
+    names = _names(db, {it.model_id for s in sales for it in s.items})
+    clients = dict(db.execute(select(Client.id, Client.full_name)
+                              .where(Client.id.in_({s.client_id for s in sales}))).all()) if sales else {}
+    costs = lot_costs(db, [it.id for s in sales for it in s.items]) if show_cost else {}
+    out = []
+    for s in sales:
+        items = []
+        for it in s.items:
+            o = SaleItemOut.model_validate(it)
+            o.model_name = names.get(it.model_id)
+            if show_cost:
+                o.cost_uzs = costs.get(it.id, 0)
+                o.profit_uzs = it.amount_uzs - o.cost_uzs
+            items.append(o)
+        so = SaleOut(id=s.id, client_id=s.client_id, client_name=clients.get(s.client_id), date=s.date,
+                     total_uzs=s.total_uzs, status=s.status, note=s.note, items=items, created_by=s.created_by,
+                     created_at=s.created_at, cancelled_at=s.cancelled_at)
+        if show_cost:
+            so.cost_uzs = sum(i.cost_uzs or 0 for i in items)
+            so.profit_uzs = s.total_uzs - so.cost_uzs
+        out.append(so)
     return out
 
 
-def _issue_out(db: Session, i: Issue) -> IssueOut:
-    names = _names(db, {it.model_id for it in i.items})
-    return IssueOut(id=i.id, filial_id=i.filial_id, date=i.date, note=i.note, created_by=i.created_by,
-                    created_at=i.created_at, total_qty=sum(it.qty for it in i.items),
-                    items=[IssueItemOut(model_id=it.model_id, model_name=names.get(it.model_id), qty=it.qty)
-                           for it in i.items])
-
-
-def _sale_out(db: Session, s: Sale) -> SaleOut:
-    names = _names(db, {it.model_id for it in s.items})
-    c = db.get(Client, s.client_id)
-    items = []
-    for it in s.items:
-        o = SaleItemOut.model_validate(it)
-        o.model_name = names.get(it.model_id)
-        items.append(o)
-    return SaleOut(id=s.id, client_id=s.client_id, client_name=c.full_name if c else None, date=s.date,
-                   total_uzs=s.total_uzs, status=s.status, note=s.note, items=items, created_by=s.created_by,
-                   created_at=s.created_at, cancelled_at=s.cancelled_at)
+def batch_available(db: Session, filial_id: int, model_id: int) -> list[tuple[int, int]]:
+    """Filial omboridagi shu model partiyalari (eng eskisidan): [(batch_id, qolgan dona)]."""
+    produced = db.execute(
+        select(StageWork.batch_id, func.sum(StageWork.qty)).join(Batch, Batch.id == StageWork.batch_id)
+        .where(Batch.filial_id == filial_id, Batch.model_id == model_id, Batch.deleted_at.is_(None),
+               StageWork.stage == "upakovka", StageWork.deleted_at.is_(None))
+        .group_by(StageWork.batch_id).order_by(StageWork.batch_id)).all()
+    sold = sold_by_batch(db, [b for b, _ in produced])
+    return [(b, int(q) - sold.get(b, 0)) for b, q in produced if int(q) - sold.get(b, 0) > 0]
 
 
 # ---------- tayyor mahsulot ombori ----------
-@router.get("/stock", response_model=list[StockRow], summary="Model bo'yicha tayyor mahsulot qoldig'i",
-            description="location=filial (filial ombori) yoki location=seller (sotuvchi zaxirasi, filial_id — qaysi "
-                        "filialdan kelgani). Faqat qoldig'i 0 dan katta qatorlar.")
-def get_stock(location: str = Query("filial", pattern="^(filial|seller)$"), filial_id: int | None = None,
-              model_id: int | None = None, acc: Access = Depends(access("stock")), db: Session = Depends(get_db)):
-    if location == "seller" and acc.user.role != "boss":
-        raise forbidden("Sotuvchi zaxirasi: GET /seller/stock")
+@router.get("/stock", response_model=list[StockRow], summary="Filial omboridagi tayyor mahsulot qoldig'i",
+            description="Model bo'yicha, faqat qoldig'i 0 dan katta qatorlar.")
+def get_stock(filial_id: int | None = None, model_id: int | None = None, acc: Access = Depends(access("stock")),
+              db: Session = Depends(get_db)):
     stmt = select(StockBalance, Model.name).join(Model, Model.id == StockBalance.model_id).where(
-        StockBalance.location == location, StockBalance.qty > 0)
+        StockBalance.location == "filial", StockBalance.qty > 0)
     filial_id = acc.read_filial(filial_id)
     if filial_id is not None:
         stmt = stmt.where(StockBalance.filial_id == filial_id)
     if model_id:
         stmt = stmt.where(StockBalance.model_id == model_id)
     rows = db.execute(stmt.order_by(StockBalance.filial_id, Model.name)).all()
-    return [StockRow(location=b.location, filial_id=b.filial_id, model_id=b.model_id, model_name=name, qty=b.qty)
-            for b, name in rows]
+    return [StockRow(filial_id=b.filial_id, model_id=b.model_id, model_name=name, qty=b.qty) for b, name in rows]
 
 
 @router.get("/stock/moves", response_model=PageOut[MoveOut], summary="Harakatlar jurnali",
-            description="reason: production, issue, issue_cancel, sale, sale_cancel. Filtr: location, filial_id, "
-                        "model_id, reason, from, to.")
+            description="reason: production (upakovka), sale, sale_cancel. Filtr: filial_id, model_id, reason, from, to.")
 def stock_moves(
-    pg: Page = Depends(), per: Period = Depends(), location: str | None = Query(None, pattern="^(filial|seller)$"),
-    filial_id: int | None = None, model_id: int | None = None, reason: str | None = None,
-    user_acc: Access = Depends(access("stock")), db: Session = Depends(get_db),
+    pg: Page = Depends(), per: Period = Depends(), filial_id: int | None = None, model_id: int | None = None,
+    reason: str | None = None, acc: Access = Depends(access("stock")), db: Session = Depends(get_db),
 ):
     stmt = select(StockMove)
-    if user_acc.user.role != "boss":
-        location = "filial"
-    if location:
-        stmt = stmt.where(StockMove.location == location)
-    filial_id = user_acc.read_filial(filial_id)
+    filial_id = acc.read_filial(filial_id)
     if filial_id is not None:
         stmt = stmt.where(StockMove.filial_id == filial_id)
     if model_id:
@@ -291,91 +267,12 @@ def stock_moves(
     return PageOut(items=items, total=total)
 
 
-# ---------- sotuvchiga chiqarish ----------
-@router.get("/issues", response_model=PageOut[IssueOut], summary="Sotuvchiga chiqimlar")
-def list_issues(pg: Page = Depends(), per: Period = Depends(), filial_id: int | None = None,
-                acc: Access = Depends(access("issues")), db: Session = Depends(get_db)):
-    filial_id = acc.read_filial(filial_id)
-    stmt = select(Issue).where(Issue.deleted_at.is_(None))
-    if filial_id is not None:
-        stmt = stmt.where(Issue.filial_id == filial_id)
-    if per.from_:
-        stmt = stmt.where(Issue.date >= per.from_)
-    if per.to:
-        stmt = stmt.where(Issue.date <= per.to)
-    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-    rows = db.scalars(stmt.order_by(Issue.date.desc(), Issue.id.desc()).offset(pg.offset).limit(pg.limit)).all()
-    return PageOut(items=[_issue_out(db, i) for i in rows], total=total)
-
-
-@router.post("/issues", response_model=IssueOut, status_code=201, summary="Sotuvchiga chiqim",
-             description="Filial ombori kamayadi, sotuvchi zaxirasi ko'payadi. Yetmasa — 409 INSUFFICIENT_STOCK. "
-                         "1-filialda omborchi, 2- va 3-filialda yordamchi manager (va boshliq).")
-def create_issue(data: IssueIn, acc: Access = Depends(access("issues")), db: Session = Depends(get_db)):
-    acc.check_write(data.filial_id)
-    if db.get(Filial, data.filial_id) is None:
-        raise validation("Filial topilmadi", {"field": "filial_id"})
-    not_future(data.date)
-    need = _merge(data.items)
-    for mid in need:
-        _model_exists(db, mid)
-    i = Issue(filial_id=data.filial_id, date=data.date, note=data.note, created_by=acc.user.id)
-    db.add(i)
-    db.flush()
-    names = _names(db, set(need))
-    for mid, qty in sorted(need.items()):
-        try:
-            stock.move(db, acc.user, "filial", data.filial_id, mid, -qty, "issue", i.id, data.date)
-        except Exception as e:
-            if getattr(e, "code", None) == "INSUFFICIENT_STOCK":
-                e.message = f"{names.get(mid)}: {e.message}"  # type: ignore[attr-defined]
-                e.details = {**(e.details or {}), "model_id": mid}  # type: ignore[attr-defined]
-            raise
-        stock.move(db, acc.user, "seller", data.filial_id, mid, qty, "issue", i.id, data.date)
-        db.add(IssueItem(issue_id=i.id, model_id=mid, qty=qty))
-    db.flush()
-    db.refresh(i)
-    text = ", ".join(f"{names.get(m)} {q} dona" for m, q in sorted(need.items()))
-    audit.log(db, acc.user, "create", "issue", i.id, f"Sotuvchiga chiqardi: {text}",
-              after=audit.snap(i, {"items": {str(k): v for k, v in need.items()}}), filial_id=i.filial_id)
-    db.commit()
-    return _issue_out(db, i)
-
-
-@router.get("/issues/{issue_id}", response_model=IssueOut, summary="Chiqim")
-def read_issue(issue_id: int, acc: Access = Depends(access("issues")), db: Session = Depends(get_db)):
-    i = db.scalar(select(Issue).where(Issue.id == issue_id, Issue.deleted_at.is_(None)))
-    if i is None:
-        raise not_found("Chiqim")
-    acc.check_read(i.filial_id)
-    return _issue_out(db, i)
-
-
-@router.delete("/issues/{issue_id}", summary="Chiqimni bekor qilish",
-               description="Sotuvchi zaxirasi yetsa — mahsulot filial omboriga qaytadi.")
-def delete_issue(issue_id: int, acc: Access = Depends(access("issues")), db: Session = Depends(get_db)):
-    i = db.scalar(select(Issue).where(Issue.id == issue_id, Issue.deleted_at.is_(None)).with_for_update())
-    if i is None:
-        raise not_found("Chiqim")
-    acc.check_write(i.filial_id)
-    check_owner(acc.user, i.created_by)
-    before = audit.snap(i)
-    today_ = now().date()
-    for it in sorted(i.items, key=lambda x: x.model_id):
-        stock.move(db, acc.user, "seller", i.filial_id, it.model_id, -it.qty, "issue_cancel", i.id, today_)
-        stock.move(db, acc.user, "filial", i.filial_id, it.model_id, it.qty, "issue_cancel", i.id, today_)
-    i.deleted_at = now()
-    audit.log(db, acc.user, "delete", "issue", i.id, f"Sotuvchiga chiqimni bekor qildi (#{i.id})", before=before,
-              filial_id=i.filial_id)
-    db.commit()
-    return {"ok": True}
-
-
 # ---------- sotuvchi ----------
-@router.get("/seller/stock", response_model=list[SellerStockRow], summary="Sotuvchi zaxirasi va narxlari",
-            description="Zaxirasi bor yoki narxi qo'yilgan modellar. filial_id — faqat shu filialdan kelgan mahsulot.")
+@router.get("/seller/stock", response_model=list[SellerStockRow], summary="Sotishga bor mahsulot va narxlar",
+            description="Hamma filial omboridagi tayyor mahsulot (filial_id — faqat shu filial). Tannarx "
+                        "ko'rsatilmaydi.")
 def seller_stock(filial_id: int | None = None, _: Access = Depends(access("sales")), db: Session = Depends(get_db)):
-    stmt = select(StockBalance).where(StockBalance.location == "seller", StockBalance.qty > 0)
+    stmt = select(StockBalance).where(StockBalance.location == "filial", StockBalance.qty > 0)
     if filial_id is not None:
         stmt = stmt.where(StockBalance.filial_id == filial_id)
     by_model: dict[int, list[FilialQty]] = {}
@@ -396,7 +293,7 @@ def seller_stock(filial_id: int | None = None, _: Access = Depends(access("sales
     return out
 
 
-@router.put("/seller/prices/{model_id}", response_model=PriceOut, summary="Narx qo'yish: price, currency")
+@router.put("/seller/prices/{model_id}", response_model=PriceOut, summary="Sotuv narxini qo'yish: price, currency")
 def set_price(model_id: int, data: PriceIn, acc: Access = Depends(access("sales")), db: Session = Depends(get_db)):
     check_amount(data.price, data.currency, "price")
     m = _model_exists(db, model_id)
@@ -468,12 +365,11 @@ def patch_client(client_id: int, data: ClientPatch, acc: Access = Depends(access
 # ---------- sotuv ----------
 @router.get("/sales", response_model=PageOut[SaleOut], summary="Sotuvlar",
             description="Filtr: client_id, status (active/cancelled), model_id, filial_id (shu filial mahsuloti "
-                        "bor sotuvlar), from, to.")
+                        "bor sotuvlar), from, to. Boshliq uchun tannarx va sof foyda ham qaytadi.")
 def list_sales(
     pg: Page = Depends(), per: Period = Depends(), client_id: int | None = None,
     status: str | None = Query(None, pattern="^(active|cancelled)$"), model_id: int | None = None,
-    filial_id: int | None = None,
-    _: Access = Depends(access("sales")), db: Session = Depends(get_db),
+    filial_id: int | None = None, acc: Access = Depends(access("sales")), db: Session = Depends(get_db),
 ):
     stmt = select(Sale).where(Sale.deleted_at.is_(None))
     if client_id:
@@ -489,15 +385,14 @@ def list_sales(
     if per.to:
         stmt = stmt.where(Sale.date <= per.to)
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-    rows = db.scalars(stmt.order_by(Sale.date.desc(), Sale.id.desc()).offset(pg.offset).limit(pg.limit)).all()
-    return PageOut(items=[_sale_out(db, s) for s in rows], total=total)
+    rows = list(db.scalars(stmt.order_by(Sale.date.desc(), Sale.id.desc()).offset(pg.offset).limit(pg.limit)))
+    return PageOut(items=sales_out(db, rows, acc.user.role == "boss"), total=total)
 
 
 @router.post("/sales", response_model=SaleOut, status_code=201, summary="Sotuv",
-             description="Sotuvchi o'z zaxirasidan sotadi (hamma filial mahsuloti). Qatorda filial_id berilsa — shu "
-                         "filialdan; berilmasa — avtomatik 1-filialdan boshlab. Narxi qo'yilmagan modelni sotib "
-                         "bo'lmaydi (409 PRICE_NOT_SET). Narx berilmasa sotuvchi narxi olinadi; USD bo'lsa sotuv "
-                         "sanasi kursi.")
+             description="Sotuvchi to'g'ridan-to'g'ri filial omboridan sotadi (hamma filial). Qatorda filial_id "
+                         "berilsa — shu filialdan; berilmasa — avtomatik 1-filialdan boshlab. Mahsulot eng eski "
+                         "partiyadan olinadi (FIFO). Narxi qo'yilmagan modelni sotib bo'lmaydi (409 PRICE_NOT_SET).")
 def create_sale(data: SaleIn, acc: Access = Depends(access("sales")), db: Session = Depends(get_db)):
     not_future(data.date)
     c = db.scalar(select(Client).where(Client.id == data.client_id, Client.deleted_at.is_(None)))
@@ -531,13 +426,13 @@ def create_sale(data: SaleIn, acc: Access = Depends(access("sales")), db: Sessio
             rate, fb, price_uzs = None, False, round_som(price)
         priced.append((it, price, currency, rate, fb, price_uzs))
 
-    # Qoldiqlarni bir xil tartibda qulflaymiz (model, filial) — parallel sotuvlarda deadlock bo'lmasin.
+    # Ombor qoldiqlarini bir xil tartibda qulflaymiz (model, filial) — parallel sotuvlarda deadlock bo'lmasin.
     avail: dict[tuple[int, int], int] = {}
     for mid in sorted(model_ids):
         for fid in filials:
-            avail[(mid, fid)] = stock.lock_balance(db, "seller", fid, mid).qty
+            avail[(mid, fid)] = stock.lock_balance(db, "filial", fid, mid).qty
 
-    lines: list[SaleItem] = []
+    lines: list[tuple[SaleItem, int]] = []
     for it, price, currency, rate, fb, price_uzs in priced:
         if it.filial_id is not None:
             have = avail[(it.model_id, it.filial_id)]
@@ -564,35 +459,47 @@ def create_sale(data: SaleIn, acc: Access = Depends(access("sales")), db: Sessio
                     break
         for fid, q in portions:
             avail[(it.model_id, fid)] -= q
-            lines.append(SaleItem(model_id=it.model_id, filial_id=fid, qty=q, price=price, currency=currency,
-                                  rate=rate, rate_is_fallback=fb, price_uzs=price_uzs, amount_uzs=price_uzs * q))
+            lines.append((SaleItem(model_id=it.model_id, filial_id=fid, qty=q, price=price, currency=currency,
+                                   rate=rate, rate_is_fallback=fb, price_uzs=price_uzs, amount_uzs=price_uzs * q),
+                          fid))
 
-    s = Sale(client_id=c.id, date=data.date, total_uzs=sum(x.amount_uzs for x in lines), status="active",
+    s = Sale(client_id=c.id, date=data.date, total_uzs=sum(x.amount_uzs for x, _ in lines), status="active",
              note=data.note, created_by=acc.user.id)
     db.add(s)
     db.flush()
-    for ln in lines:
-        stock.move(db, acc.user, "seller", ln.filial_id, ln.model_id, -ln.qty, "sale", s.id, data.date)
+    for ln, fid in lines:
         ln.sale_id = s.id
         db.add(ln)
+        db.flush()  # oldingi qatorlarning partiya yozuvlari ham bazaga tushadi — qayta hisoblanmaydi
+        left = ln.qty
+        for bid, q in batch_available(db, fid, ln.model_id):
+            t = min(left, q)
+            db.add(SaleItemLot(sale_item_id=ln.id, batch_id=bid, qty=t))
+            left -= t
+            if left == 0:
+                break
+        if left:
+            raise conflict("STOCK_MISMATCH", "Ombor qoldig'i partiyalar bilan mos emas, boshliqqa xabar bering",
+                           {"model_id": ln.model_id, "filial_id": fid})
+        stock.move(db, acc.user, "filial", fid, ln.model_id, -ln.qty, "sale", s.id, data.date)
     db.flush()
     db.refresh(s)
     audit.log(db, acc.user, "create", "sale", s.id, f"Sotuv: {c.full_name} — {audit.som(s.total_uzs)} so'm",
               after=audit.snap(s), filial_id=None)
     db.commit()
-    return _sale_out(db, s)
+    return sales_out(db, [s], acc.user.role == "boss")[0]
 
 
 @router.get("/sales/{sale_id}", response_model=SaleOut, summary="Sotuv tafsiloti")
-def read_sale(sale_id: int, _: Access = Depends(access("sales")), db: Session = Depends(get_db)):
+def read_sale(sale_id: int, acc: Access = Depends(access("sales")), db: Session = Depends(get_db)):
     s = db.scalar(select(Sale).where(Sale.id == sale_id, Sale.deleted_at.is_(None)))
     if s is None:
         raise not_found("Sotuv")
-    return _sale_out(db, s)
+    return sales_out(db, [s], acc.user.role == "boss")[0]
 
 
 @router.post("/sales/{sale_id}/cancel", response_model=SaleOut, summary="Sotuvni bekor qilish",
-             description="Mahsulot sotuvchi zaxirasiga qaytadi; sotuv statistikadan chiqadi.")
+             description="Mahsulot o'sha filial omboriga (o'sha partiyaga) qaytadi; sotuv statistikadan chiqadi.")
 def cancel_sale(sale_id: int, acc: Access = Depends(access("sales")), db: Session = Depends(get_db)):
     s = db.scalar(select(Sale).where(Sale.id == sale_id, Sale.deleted_at.is_(None)).with_for_update())
     if s is None:
@@ -605,10 +512,10 @@ def cancel_sale(sale_id: int, acc: Access = Depends(access("sales")), db: Sessio
     for it in s.items:
         qty[(it.model_id, it.filial_id)] = qty.get((it.model_id, it.filial_id), 0) + it.qty
     for (mid, fid), q in sorted(qty.items()):
-        stock.move(db, acc.user, "seller", fid, mid, q, "sale_cancel", s.id, now().date())
+        stock.move(db, acc.user, "filial", fid, mid, q, "sale_cancel", s.id, now().date())
     s.status, s.cancelled_at, s.cancelled_by = "cancelled", now(), acc.user.id
     c = db.get(Client, s.client_id)
     audit.log(db, acc.user, "update", "sale", s.id, f"Sotuvni bekor qildi: {c.full_name if c else ''} — "
               f"{audit.som(s.total_uzs)} so'm", before=before, after=audit.snap(s))
     db.commit()
-    return _sale_out(db, s)
+    return sales_out(db, [s], acc.user.role == "boss")[0]

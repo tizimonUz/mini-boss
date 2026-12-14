@@ -34,7 +34,13 @@ RATE = Decimal("12172.12")
 
 @pytest.fixture(scope="session", autouse=True)
 def _schema():
-    Base.metadata.drop_all(engine)
+    # Test bazasidagi BARCHA jadvallar (eski sxemadan qolganlari ham) o'chiriladi, keyin qayta yaratiladi.
+    with engine.begin() as conn:
+        conn.execute(text("SET FOREIGN_KEY_CHECKS=0"))
+        for (t,) in conn.execute(text("SELECT table_name FROM information_schema.tables "
+                                      "WHERE table_schema = DATABASE()")).all():
+            conn.execute(text(f"DROP TABLE `{t}`"))
+        conn.execute(text("SET FOREIGN_KEY_CHECKS=1"))
     Base.metadata.create_all(engine)
     yield
 
