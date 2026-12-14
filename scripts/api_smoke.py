@@ -221,7 +221,13 @@ call("POST", "/raw-materials", tok["head"], 403, json={"filial_id": 1, "name": "
 call("GET", "/raw-materials", tok["asst2"], 403, params={"filial_id": 1}, label="boshqa filial → 403")
 call("GET", "/me", None, 401, label="tokensiz → 401")
 
-# ---------- 12. Chiqish ----------
+# ---------- 12. O'z parolini o'zgartirish ----------
+np = call("POST", "/me/password", tok["seller"], json={"old_password": "Parol1234", "new_password": "4444"})
+call("GET", "/me", tok["seller"], 401, label="eski token → 401")
+call("GET", "/me", np["access"], label="yangi token")
+login(phones["seller"], "4444")
+
+# ---------- 13. Chiqish ----------
 call("POST", "/auth/logout", json={"refresh": r2["refresh"]})
 call("POST", "/auth/refresh", expect=401, json={"refresh": r2["refresh"]}, label="logoutdan keyin")
 
