@@ -74,7 +74,7 @@ for name, (role, fid) in roles.items():
     uid[name] = u["id"]
 call("GET", "/users", boss)
 call("GET", f"/users/{uid['head']}", boss)
-call("PATCH", f"/users/{uid['head']}", boss, json={"phone": "+998901234567"})
+call("PATCH", f"/users/{uid['head']}", boss, json={"full_name": f"Bosh manager {RUN}"})
 call("POST", f"/users/{uid['head']}/reset-password", boss, json={"password": "Yangi12345"})
 tok["head"] = login(phones["head"], "Yangi12345")["access"]
 for name in ("asst2", "store", "seller"):
