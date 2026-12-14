@@ -28,8 +28,8 @@ me_router = APIRouter(tags=["Kirish"])
 
 class LoginIn(In):
     phone: str = Field(min_length=5, max_length=30, description="Telefon raqami (har qanday ko'rinishda)",
-                       examples=["90 000 00 00"])
-    password: str = Field(min_length=1, max_length=128, examples=["12345678"])
+                       examples=["90 123 45 67"])
+    password: str = Field(min_length=1, max_length=128, examples=["parol"])
 
 
 class OwnPasswordIn(In):

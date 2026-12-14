@@ -19,7 +19,7 @@ router = APIRouter(prefix="/users", tags=["Foydalanuvchilar"])
 
 Password = Field(min_length=4, max_length=128, description="Kamida 4 belgi")
 PhoneIn = Field(min_length=5, max_length=30, description="Telefon raqami — u bilan tizimga kiriladi",
-                examples=["90 000 00 01"])
+                examples=["90 123 45 67"])
 
 
 class UserCreate(In):
@@ -29,7 +29,7 @@ class UserCreate(In):
     role: RoleCode
     filial_id: int | None = None
     model_config = {"json_schema_extra": {"examples": [{
-        "full_name": "Ali Valiyev", "phone": "90 000 00 01", "password": "12345678",
+        "full_name": "Ali Valiyev", "phone": "90 123 45 67", "password": "parol",
         "role": "assistant_manager", "filial_id": 2}]}}
 
 
