@@ -57,7 +57,7 @@ def build():
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
     with SessionLocal() as db:
-        seed(db, "boss", "PerfParol123")
+        seed(db, "900000000", "PerfParol123")
         models = []
         for i in range(40):
             m = Model(name=f"Model {i}", is_active=True)
@@ -142,7 +142,7 @@ def build():
 
 def measure():
     c = TestClient(app)
-    tok = c.post("/api/v1/auth/login", json={"login": "boss", "password": "PerfParol123"}).json()["access"]
+    tok = c.post("/api/v1/auth/login", json={"phone": "900000000", "password": "PerfParol123"}).json()["access"]
     h = {"Authorization": f"Bearer {tok}"}
     p = {"from": START.isoformat(), "to": NOW.isoformat()}
     month = NOW.strftime("%Y-%m")

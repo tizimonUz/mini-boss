@@ -25,6 +25,7 @@ from app.models import (
     StockMove,
 )
 from app.perms import Access, check_owner
+from app.phone import clean as clean_phone
 from app.schemas import (
     Currency,
     In,
@@ -428,7 +429,7 @@ def list_clients(pg: Page = Depends(), q: str | None = Query(None), _: Access = 
 
 @router.post("/clients", response_model=ClientOut, status_code=201, summary="Mijoz qo'shish")
 def create_client(data: ClientIn, acc: Access = Depends(access("sales")), db: Session = Depends(get_db)):
-    c = Client(full_name=data.full_name, phone=data.phone, note=data.note, created_by=acc.user.id)
+    c = Client(full_name=data.full_name, phone=clean_phone(data.phone), note=data.note, created_by=acc.user.id)
     db.add(c)
     db.flush()
     audit.log(db, acc.user, "create", "client", c.id, f"Mijoz qo'shdi: {c.full_name}", after=audit.snap(c))
@@ -451,6 +452,8 @@ def patch_client(client_id: int, data: ClientPatch, acc: Access = Depends(access
     if c is None:
         raise not_found("Mijoz")
     fields = data.model_dump(exclude_unset=True)
+    if "phone" in fields:
+        fields["phone"] = clean_phone(fields["phone"])
     if "full_name" in fields and fields["full_name"] is None:
         raise validation("full_name bo'sh bo'lishi mumkin emas", {"field": "full_name"})
     before = audit.snap(c)

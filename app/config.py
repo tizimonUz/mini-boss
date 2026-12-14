@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     cbu_url_today: str = "https://cbu.uz/uz/arkhiv-kursov-valyut/json/"
     cbu_timeout: float = 5.0
 
-    seed_boss_login: str = "boss"
+    seed_boss_phone: str = "900000000"
     seed_boss_password: str = ""
 
     backup_dir: str = "backups"

@@ -1,7 +1,7 @@
 """Ishlab turgan serverdagi BARCHA API yo'llariga haqiqiy HTTP so'rov yuboradi (to'liq ish jarayoni bo'yicha)
 va OpenAPI'dagi har bir (metod, yo'l) qamrab olinganini tekshiradi.
 
-    python scripts/api_smoke.py http://127.0.0.1:8000 boss PAROL
+    python scripts/api_smoke.py http://127.0.0.1:8000 BOSS_TELEFON PAROL
 
 Ma'lumot yaratadi — faqat test/staging bazasida ishlating.
 """
@@ -47,7 +47,7 @@ def call(method: str, path: str, token: str | None = None, expect: int = 200, js
 
 
 def login(lg, pw):
-    return call("POST", "/auth/login", json={"login": lg, "password": pw}, label=lg)
+    return call("POST", "/auth/login", json={"phone": lg, "password": pw}, label=lg)
 
 
 # ---------- 1. Kirish ----------
@@ -65,8 +65,10 @@ tok = {}
 roles = {"head": ("head_manager", 1), "asst2": ("assistant_manager", 2), "store": ("storekeeper", 1),
          "seller": ("seller", None)}
 uid = {}
+_base = 930000000 + int(RUN, 16) % 60000 * 10
+phones = {n: str(_base + i) for i, n in enumerate(roles)}
 for name, (role, fid) in roles.items():
-    u = call("POST", "/users", boss, 201, json={"full_name": f"{name.title()} {RUN}", "login": f"{name}_{RUN}",
+    u = call("POST", "/users", boss, 201, json={"full_name": f"{name.title()} {RUN}", "phone": phones[name],
                                                   "password": "Parol1234", "role": role, "filial_id": fid},
              label=role)
     uid[name] = u["id"]
@@ -74,9 +76,9 @@ call("GET", "/users", boss)
 call("GET", f"/users/{uid['head']}", boss)
 call("PATCH", f"/users/{uid['head']}", boss, json={"phone": "+998901234567"})
 call("POST", f"/users/{uid['head']}/reset-password", boss, json={"password": "Yangi12345"})
-tok["head"] = login(f"head_{RUN}", "Yangi12345")["access"]
+tok["head"] = login(phones["head"], "Yangi12345")["access"]
 for name in ("asst2", "store", "seller"):
-    tok[name] = login(f"{name}_{RUN}", "Parol1234")["access"]
+    tok[name] = login(phones[name], "Parol1234")["access"]
 
 # ---------- 3. Hodimlar ----------
 STAGES = ["bichuv", "overlok", "tikuv", "raspa", "chistka", "piston", "dazmol", "upakovka"]

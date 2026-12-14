@@ -11,6 +11,7 @@ from app.deps import Page, access
 from app.errors import not_found, validation
 from app.models import STAGE_NAMES, Filial, Worker
 from app.perms import Access
+from app.phone import clean as clean_phone
 from app.schemas import In, Name, Out, PageOut, Phone, StageCode, TkDateTime
 
 router = APIRouter(prefix="/workers", tags=["Hodimlar"])
@@ -94,7 +95,7 @@ def create_worker(data: WorkerIn, acc: Access = Depends(access("workers")), db: 
     acc.check_write(data.filial_id)
     if db.get(Filial, data.filial_id) is None:
         raise validation("Filial topilmadi", {"field": "filial_id"})
-    w = Worker(filial_id=data.filial_id, full_name=data.full_name, phone=data.phone, position=data.position,
+    w = Worker(filial_id=data.filial_id, full_name=data.full_name, phone=clean_phone(data.phone), position=data.position,
                hired_at=data.hired_at or today(), is_active=True, created_by=acc.user.id)
     db.add(w)
     db.flush()
@@ -112,6 +113,8 @@ def patch_worker(worker_id: int, data: WorkerPatch, acc: Access = Depends(access
     w = get_worker(db, worker_id, lock=True)
     acc.check_write(w.filial_id)
     fields = data.model_dump(exclude_unset=True)
+    if "phone" in fields:
+        fields["phone"] = clean_phone(fields["phone"])
     for k in ("filial_id", "full_name", "position", "is_active"):
         if k in fields and fields[k] is None:
             raise validation(f"{k} bo'sh bo'lishi mumkin emas", {"field": k})

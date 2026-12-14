@@ -9,12 +9,14 @@ from app import audit
 from app.config import now, settings
 from app.db import get_db
 from app.deps import current_user
-from app.errors import AppError, unauthorized
+from app.errors import AppError, unauthorized, validation
 from app.models import Filial, RefreshToken, User
+from app.phone import normalize as phone_key
 from app.schemas import In, Ok, Out, RoleCode
 from app.security import (
     DUMMY_HASH,
     create_access,
+    hash_password,
     hash_refresh,
     new_refresh,
     verify_password,
@@ -25,8 +27,14 @@ me_router = APIRouter(tags=["Kirish"])
 
 
 class LoginIn(In):
-    login: str = Field(min_length=1, max_length=50, examples=["boss"])
-    password: str = Field(min_length=1, max_length=128, examples=["parol1234"])
+    phone: str = Field(min_length=5, max_length=30, description="Telefon raqami (har qanday ko'rinishda)",
+                       examples=["90 000 00 00"])
+    password: str = Field(min_length=1, max_length=128, examples=["12345678"])
+
+
+class OwnPasswordIn(In):
+    old_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=4, max_length=128, description="Kamida 4 belgi")
 
 
 class RefreshIn(In):
@@ -37,7 +45,6 @@ class UserOut(Out):
     id: int
     full_name: str
     phone: str | None
-    login: str
     role: RoleCode
     filial_id: int | None
     filial_name: str | None = None
@@ -72,14 +79,18 @@ def revoke_all(db: Session, user_id: int) -> None:
                .values(revoked_at=now()))
 
 
-@router.post("/login", response_model=TokensOut, summary="Login va parol → access, refresh, user",
+@router.post("/login", response_model=TokensOut, summary="Telefon raqami va parol → access, refresh, user",
              responses={401: {"description": "Login yoki parol noto'g'ri"},
                         429: {"description": "5 marta noto'g'ri — 15 daqiqaga bloklangan (LOGIN_BLOCKED)"}})
 def login(data: LoginIn, db: Session = Depends(get_db)):
-    user = db.scalar(select(User).where(User.login == data.login.strip()).with_for_update())
+    try:
+        key = phone_key(data.phone)
+    except AppError:
+        raise unauthorized("Telefon raqami yoki parol noto'g'ri") from None
+    user = db.scalar(select(User).where(User.login == key).with_for_update())
     if user is None:
         verify_password(data.password, DUMMY_HASH)
-        raise unauthorized("Login yoki parol noto'g'ri")
+        raise unauthorized("Telefon raqami yoki parol noto'g'ri")
     t = now()
     if user.blocked_until and user.blocked_until > t:
         minutes = max(1, int((user.blocked_until - t).total_seconds() // 60) + 1)
@@ -95,7 +106,7 @@ def login(data: LoginIn, db: Session = Depends(get_db)):
                            f"Login {settings.login_block_minutes} daqiqaga bloklandi",
                            {"retry_after_minutes": settings.login_block_minutes})
         db.commit()
-        raise unauthorized("Login yoki parol noto'g'ri")
+        raise unauthorized("Telefon raqami yoki parol noto'g'ri")
     if not user.is_active:
         db.commit()
         raise unauthorized("Foydalanuvchi bloklangan")
@@ -141,3 +152,21 @@ def logout(data: RefreshIn, db: Session = Depends(get_db)):
 @me_router.get("/me", response_model=UserOut, summary="Joriy foydalanuvchi, roli, filiali")
 def me(user: User = Depends(current_user), db: Session = Depends(get_db)):
     return user_out(db, user)
+
+
+@me_router.post("/me/password", response_model=TokensOut, summary="O'z parolini o'zgartirish",
+                description="Eski va yangi parol (kamida 4 belgi). Boshqa qurilmalardagi sessiyalar bekor qilinadi, "
+                            "javobda shu qurilma uchun yangi tokenlar qaytadi.")
+def change_own_password(data: OwnPasswordIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    u = db.scalar(select(User).where(User.id == user.id).with_for_update())
+    if not verify_password(data.old_password, u.password_hash):
+        raise validation("Eski parol noto'g'ri", {"field": "old_password"})
+    if data.old_password == data.new_password:
+        raise validation("Yangi parol eskisidan farq qilishi kerak", {"field": "new_password"})
+    u.password_hash = hash_password(data.new_password)
+    u.token_version += 1
+    revoke_all(db, u.id)
+    tokens = issue_tokens(db, u)
+    audit.log(db, u, "update", "user", u.id, f"O'z parolini o'zgartirdi: {u.full_name}", filial_id=u.filial_id)
+    db.commit()
+    return tokens

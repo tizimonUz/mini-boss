@@ -47,7 +47,7 @@ def _clean_db(_schema):
             conn.execute(text(f"DELETE FROM `{t.name}`"))
         conn.execute(text("SET FOREIGN_KEY_CHECKS=1"))
     with SessionLocal() as db:
-        seed(db, "boss", BOSS_PASSWORD)
+        seed(db, "90 000 00 00", BOSS_PASSWORD)
     yield
 
 
@@ -132,8 +132,13 @@ def client():
         yield c
 
 
-def login(client: TestClient, login_: str, password: str) -> Api:
-    r = client.post("/api/v1/auth/login", json={"login": login_, "password": password})
+PHONES = {"boss": "900000000", "head": "900000001", "asst2": "900000002", "asst3": "900000003",
+          "store": "900000004", "seller": "900000005"}
+
+
+def login(client: TestClient, who: str, password: str) -> Api:
+    """who — PHONES kaliti yoki telefon raqamining o'zi."""
+    r = client.post("/api/v1/auth/login", json={"phone": PHONES.get(who, who), "password": password})
     data = ok(r)
     return Api(client, data["access"], data["user"])
 
@@ -152,7 +157,7 @@ def staff(client, boss) -> dict[str, Api]:
     }
     out = {"boss": boss}
     for name, (role, filial) in people.items():
-        ok(boss.post("/users", {"full_name": name.title(), "login": name, "password": "Parol1234", "role": role,
+        ok(boss.post("/users", {"full_name": name.title(), "phone": PHONES[name], "password": "Parol1234", "role": role,
                                 "filial_id": filial}), 201)
         out[name] = login(client, name, "Parol1234")
     return out

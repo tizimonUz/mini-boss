@@ -136,7 +136,7 @@ def test_sale_validation(staff):
     err(seller.post("/sales", {"client_id": c["id"], "date": d0(), "items": [{"model_id": 1, "qty": 0}]}), 422)
     err(seller.put("/seller/prices/1", {"price": "100.5", "currency": "UZS"}), 422)
     u = ok(seller.patch(f"/clients/{c['id']}", {"phone": "+998901234567"}))
-    assert u["phone"] == "+998901234567"
+    assert u["phone"] == "+998 90 123 45 67"
 
 
 def test_photo_upload(boss):

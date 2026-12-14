@@ -10,7 +10,7 @@ py -3.12 -m venv .venv
 .venv\Scripts\pip install -r requirements-dev.txt
 copy .env.example .env        # qiymatlarni to'ldiring
 .venv\Scripts\alembic upgrade head
-.venv\Scripts\python -m app.seed               # 3 filial + boshliq (SEED_BOSS_*)
+.venv\Scripts\python -m app.seed               # 3 filial + boshliq (SEED_BOSS_PHONE / SEED_BOSS_PASSWORD)
 .venv\Scripts\uvicorn app.main:app --reload    # http://127.0.0.1:8000/docs
 .venv\Scripts\python -m app.cron               # (ixtiyoriy) kurs, zaxira, tozalash
 ```
@@ -20,7 +20,7 @@ Swagger: `/docs`, ReDoc: `/redoc`, OpenAPI: `/api/v1/openapi.json`.
 ## Testlar
 
 ```powershell
-.venv\Scripts\python -m pytest                 # 59 ta test, faqat TEST_DB_NAME bazasida
+.venv\Scripts\python -m pytest                 # 60 ta test, faqat TEST_DB_NAME bazasida
 .venv\Scripts\python scripts\perf_check.py     # bir yillik ma'lumotda statistika tezligi (< 2 s)
 .venv\Scripts\ruff check app tests
 ```
@@ -112,5 +112,9 @@ serverdan tashqariga ham ko'chirib turish tavsiya etiladi.
 15. **Qo'shimcha xato kodlari**: `RATE_UNAVAILABLE` (kurs umuman yo'q va CBU ishlamayapti), `LOGIN_TAKEN`,
     `SELF_LOCK`, `ALREADY_CANCELLED`, `REQUEST_IN_PROGRESS`, `FILE_TOO_LARGE`, `INTERNAL_ERROR`.
 16. Sotuvchi 1 ta (TZ). Kelajakda bir nechta sotuvchi bo'lsa, zaxira sotuvchi bo'yicha ham ajratiladi.
-17. Bloklash, rol/filial o'zgartirish va parol tiklash — **access token ham shu zahoti** bekor bo'ladi
+17. **Kirish telefon raqami + parol bilan** (`POST /auth/login {"phone", "password"}`); raqam har qanday ko'rinishda
+    kiritilishi mumkin ("90 000 00 00", "+998900000000"), bir xil saqlanadi. **Parol kamida 4 belgi** (TZ'da 8 edi).
+    Har kim o'z parolini o'zgartiradi (`POST /me/password`), boshliq — hammanikini (`POST /users/{id}/reset-password`).
+    *(Foydalanuvchi qarori, 2026-12-14.)*
+18. Bloklash, rol/filial o'zgartirish va parol tiklash — **access token ham shu zahoti** bekor bo'ladi
     (token_version). Eski refresh token qayta ishlatilsa — barcha sessiyalar bekor qilinadi.

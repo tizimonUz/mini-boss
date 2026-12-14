@@ -39,7 +39,7 @@ def test_5xx_logged_separately(monkeypatch):
 
     monkeypatch.setattr(common, "get_rate", boom)
     with TestClient(app, raise_server_exceptions=False) as c:
-        tok = ok(c.post("/api/v1/auth/login", json={"login": "boss", "password": BOSS_PASSWORD}))["access"]
+        tok = ok(c.post("/api/v1/auth/login", json={"phone": "900000000", "password": BOSS_PASSWORD}))["access"]
         r = c.get("/api/v1/currency-rates", headers={"Authorization": f"Bearer {tok}"})
         e = err(r, 500, "INTERNAL_ERROR")
         assert "sinov" not in e["message"]  # ichki tafsilot foydalanuvchiga chiqmaydi

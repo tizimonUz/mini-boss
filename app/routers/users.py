@@ -9,30 +9,33 @@ from app.deps import Page, access
 from app.errors import conflict, not_found, validation
 from app.models import ROLE_NAMES, Filial, User
 from app.perms import Access
+from app.phone import normalize as phone_key
+from app.phone import pretty
 from app.routers.auth import UserOut, revoke_all, user_out
-from app.schemas import In, Name, Ok, PageOut, Phone, RoleCode
+from app.schemas import In, Name, Ok, PageOut, RoleCode
 from app.security import hash_password
 
 router = APIRouter(prefix="/users", tags=["Foydalanuvchilar"])
 
-Password = Field(min_length=8, max_length=128, description="Kamida 8 belgi")
+Password = Field(min_length=4, max_length=128, description="Kamida 4 belgi")
+PhoneIn = Field(min_length=5, max_length=30, description="Telefon raqami — u bilan tizimga kiriladi",
+                examples=["90 000 00 01"])
 
 
 class UserCreate(In):
     full_name: Name
-    phone: Phone | None = None
-    login: str = Field(min_length=3, max_length=50, pattern=r"^[A-Za-z0-9_.-]+$", examples=["ali_manager"])
+    phone: str = PhoneIn
     password: str = Password
     role: RoleCode
     filial_id: int | None = None
     model_config = {"json_schema_extra": {"examples": [{
-        "full_name": "Ali Valiyev", "phone": "+998901234567", "login": "ali", "password": "Parol1234",
+        "full_name": "Ali Valiyev", "phone": "90 000 00 01", "password": "12345678",
         "role": "assistant_manager", "filial_id": 2}]}}
 
 
 class UserPatch(In):
     full_name: Name | None = None
-    phone: Phone | None = None
+    phone: str | None = Field(None, min_length=5, max_length=30, description="Yangi telefon raqami")
     role: RoleCode | None = None
     filial_id: int | None = None
     is_active: bool | None = None
@@ -67,7 +70,11 @@ def list_users(
 ):
     stmt = select(User)
     if q:
-        stmt = stmt.where(or_(User.full_name.contains(q), User.login.contains(q), User.phone.contains(q)))
+        digits = "".join(ch for ch in q if ch.isdigit())
+        conds = [User.full_name.contains(q), User.phone.contains(q)]
+        if digits:
+            conds.append(User.login.contains(digits))
+        stmt = stmt.where(or_(*conds))
     if role:
         stmt = stmt.where(User.role == role)
     if filial_id is not None:
@@ -82,9 +89,10 @@ def list_users(
 @router.post("", response_model=UserOut, status_code=201, summary="Foydalanuvchi yaratish (faqat boshliq)")
 def create_user(data: UserCreate, acc: Access = Depends(access("users")), db: Session = Depends(get_db)):
     check_role_filial(db, data.role, data.filial_id)
-    if db.scalar(select(User.id).where(User.login == data.login)):
-        raise conflict("LOGIN_TAKEN", "Bu login band", {"field": "login"})
-    u = User(full_name=data.full_name, phone=data.phone, login=data.login, password_hash=hash_password(data.password),
+    key = phone_key(data.phone)
+    if db.scalar(select(User.id).where(User.login == key)):
+        raise conflict("PHONE_TAKEN", "Bu telefon raqami band", {"field": "phone"})
+    u = User(full_name=data.full_name, phone=pretty(key), login=key, password_hash=hash_password(data.password),
              role=data.role, filial_id=data.filial_id, is_active=True, created_by=acc.user.id)
     db.add(u)
     db.flush()
@@ -109,9 +117,14 @@ def patch_user(user_id: int, data: UserPatch, acc: Access = Depends(access("user
         raise not_found("Foydalanuvchi")
     before = audit.snap(u)
     fields = data.model_dump(exclude_unset=True)
-    for key in ("full_name", "is_active", "role"):
+    for key in ("full_name", "is_active", "role", "phone"):
         if key in fields and fields[key] is None:
             raise validation(f"{key} bo'sh bo'lishi mumkin emas", {"field": key})
+    if "phone" in fields:
+        key = phone_key(fields.pop("phone"))
+        if db.scalar(select(User.id).where(User.login == key, User.id != u.id)):
+            raise conflict("PHONE_TAKEN", "Bu telefon raqami band", {"field": "phone"})
+        u.login, u.phone = key, pretty(key)
     role = fields.get("role", u.role)
     filial_id = fields["filial_id"] if "filial_id" in fields else u.filial_id
     if "role" in fields or "filial_id" in fields:
@@ -131,7 +144,9 @@ def patch_user(user_id: int, data: UserPatch, acc: Access = Depends(access("user
     return user_out(db, u)
 
 
-@router.post("/{user_id}/reset-password", response_model=Ok, summary="Yangi parol o'rnatish")
+@router.post("/{user_id}/reset-password", response_model=Ok, summary="Yangi parol o'rnatish (boshliq)",
+             description="Boshliq istalgan foydalanuvchining parolini o'zgartiradi (kamida 4 belgi). O'sha "
+                         "foydalanuvchining barcha sessiyalari bekor qilinadi.")
 def reset_password(user_id: int, data: PasswordIn, acc: Access = Depends(access("users")),
                    db: Session = Depends(get_db)):
     u = db.scalar(select(User).where(User.id == user_id).with_for_update())

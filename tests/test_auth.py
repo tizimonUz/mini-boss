@@ -12,15 +12,15 @@ def test_health_and_login(client, boss):
 
 def test_wrong_password_and_block(client, boss):
     for _ in range(4):
-        err(client.post("/api/v1/auth/login", json={"login": "boss", "password": "xato-parol"}), 401, "UNAUTHORIZED")
-    e = err(client.post("/api/v1/auth/login", json={"login": "boss", "password": "xato-parol"}), 429, "LOGIN_BLOCKED")
+        err(client.post("/api/v1/auth/login", json={"phone": "90 000 00 00", "password": "xato-parol"}), 401, "UNAUTHORIZED")
+    e = err(client.post("/api/v1/auth/login", json={"phone": "90 000 00 00", "password": "xato-parol"}), 429, "LOGIN_BLOCKED")
     assert "15 daqiqa" in e["message"]
     # to'g'ri parol bilan ham bloklangan
-    err(client.post("/api/v1/auth/login", json={"login": "boss", "password": BOSS_PASSWORD}), 429, "LOGIN_BLOCKED")
+    err(client.post("/api/v1/auth/login", json={"phone": "90 000 00 00", "password": BOSS_PASSWORD}), 429, "LOGIN_BLOCKED")
 
 
 def test_unknown_login(client):
-    err(client.post("/api/v1/auth/login", json={"login": "yoq", "password": "x"}), 401)
+    err(client.post("/api/v1/auth/login", json={"phone": "99 999 99 99", "password": "x"}), 401)
 
 
 def test_no_token_and_bad_token(client):
@@ -29,7 +29,7 @@ def test_no_token_and_bad_token(client):
 
 
 def test_refresh_rotation_and_reuse(client):
-    t1 = ok(client.post("/api/v1/auth/login", json={"login": "boss", "password": BOSS_PASSWORD}))
+    t1 = ok(client.post("/api/v1/auth/login", json={"phone": "90 000 00 00", "password": BOSS_PASSWORD}))
     t2 = ok(client.post("/api/v1/auth/refresh", json={"refresh": t1["refresh"]}))
     assert t2["refresh"] != t1["refresh"]
     # eski refresh qayta ishlatilsa — hamma sessiyalar bekor bo'ladi
@@ -38,7 +38,7 @@ def test_refresh_rotation_and_reuse(client):
 
 
 def test_logout(client):
-    t = ok(client.post("/api/v1/auth/login", json={"login": "boss", "password": BOSS_PASSWORD}))
+    t = ok(client.post("/api/v1/auth/login", json={"phone": "90 000 00 00", "password": BOSS_PASSWORD}))
     ok(client.post("/api/v1/auth/logout", json={"refresh": t["refresh"]}))
     err(client.post("/api/v1/auth/refresh", json={"refresh": t["refresh"]}), 401)
 
@@ -48,29 +48,29 @@ def test_block_user_revokes_immediately(client, boss, staff):
     ok(seller.get("/me"))
     ok(boss.patch(f"/users/{seller.id}", {"is_active": False}))
     err(seller.get("/me"), 401)
-    err(client.post("/api/v1/auth/login", json={"login": "seller", "password": "Parol1234"}), 401)
+    err(client.post("/api/v1/auth/login", json={"phone": "900000005", "password": "Parol1234"}), 401)
 
 
 def test_reset_password(client, boss, staff):
     head = staff["head"]
-    ok(boss.post(f"/users/{head.id}/reset-password", {"password": "YangiParol99"}))
+    ok(boss.post(f"/users/{head.id}/reset-password", {"password": "4321"}))
     err(head.get("/me"), 401)
-    err(client.post("/api/v1/auth/login", json={"login": "head", "password": "Parol1234"}), 401)
-    login(client, "head", "YangiParol99")
+    err(client.post("/api/v1/auth/login", json={"phone": "+998 90 000 00 01", "password": "Parol1234"}), 401)
+    login(client, "head", "4321")
 
 
 def test_user_rules(boss, staff):
-    e = err(boss.post("/users", {"full_name": "X", "login": "xx1", "password": "Parol1234", "role": "head_manager",
+    e = err(boss.post("/users", {"full_name": "X", "phone": "911111111", "password": "Parol1234", "role": "head_manager",
                                  "filial_id": 2}), 422, "VALIDATION_ERROR")
     assert "asosiy" in e["message"]
-    err(boss.post("/users", {"full_name": "X", "login": "xx2", "password": "Parol1234", "role": "seller",
+    err(boss.post("/users", {"full_name": "X", "phone": "911111112", "password": "Parol1234", "role": "seller",
                              "filial_id": 1}), 422)
-    err(boss.post("/users", {"full_name": "X", "login": "xx3", "password": "qisqa", "role": "seller"}), 422)
-    err(boss.post("/users", {"full_name": "X", "login": "head", "password": "Parol1234", "role": "seller"}), 409)
+    err(boss.post("/users", {"full_name": "X", "phone": "911111113", "password": "123", "role": "seller"}), 422)
+    err(boss.post("/users", {"full_name": "X", "phone": "90-000-00-01", "password": "Parol1234", "role": "seller"}), 409, "PHONE_TAKEN")
     err(boss.patch(f"/users/{boss.id}", {"is_active": False}), 409, "SELF_LOCK")
     for who in ("head", "asst2", "store", "seller"):
         err(staff[who].get("/users"), 403, "FORBIDDEN")
-        err(staff[who].post("/users", {"full_name": "X", "login": "yy", "password": "Parol1234", "role": "seller"}),
+        err(staff[who].post("/users", {"full_name": "X", "phone": "911111114", "password": "Parol1234", "role": "seller"}),
             403)
 
 
@@ -107,3 +107,29 @@ def test_validation_message_uzbek(boss):
     e = err(boss.post("/clients", {"phone": "+998"}), 422, "VALIDATION_ERROR")
     assert e["details"]["fields"]
     assert any(f["field"] == "full_name" and f["message"] == "Majburiy maydon" for f in e["details"]["fields"])
+
+
+def test_phone_formats_and_own_password(client, boss, staff):
+    for variant in ("90 000 00 01", "+998900000001", "998 90 000-00-01", "(90) 000 00 01"):
+        assert ok(client.post("/api/v1/auth/login", json={"phone": variant, "password": "Parol1234"}))["user"]["role"]             == "head_manager"
+    err(client.post("/api/v1/auth/login", json={"phone": "12345", "password": "Parol1234"}), 401)
+    head = staff["head"]
+    assert ok(head.get("/me"))["phone"] == "+998 90 000 00 01"
+    err(head.post("/me/password", {"old_password": "xato", "new_password": "1111"}), 422, "VALIDATION_ERROR")
+    err(head.post("/me/password", {"old_password": "Parol1234", "new_password": "123"}), 422)
+    t = ok(head.post("/me/password", {"old_password": "Parol1234", "new_password": "1111"}))
+    err(head.get("/me"), 401)  # eski token bekor
+    head.token = t["access"]
+    ok(head.get("/me"))  # yangi token ishlaydi
+    login(client, "head", "1111")
+    # boshliq o'z parolini ham, boshqanikini ham o'zgartiradi
+    boss.token = ok(boss.post("/me/password", {"old_password": BOSS_PASSWORD, "new_password": "9999"}))["access"]
+    login(client, "boss", "9999")
+    ok(boss.post(f"/users/{staff['seller'].id}/reset-password", {"password": "5555"}))
+    login(client, "seller", "5555")
+    # telefonni almashtirish
+    u = ok(boss.patch(f"/users/{head.id}", {"phone": "93 123 45 67"}))
+    assert u["phone"] == "+998 93 123 45 67"
+    login(client, "931234567", "1111")
+    err(boss.patch(f"/users/{head.id}", {"phone": "90 000 00 05"}), 409, "PHONE_TAKEN")
+    assert ok(boss.get("/users", q="93 123"))["total"] == 1
