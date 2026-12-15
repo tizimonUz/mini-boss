@@ -12,6 +12,7 @@ Bot: `python -m app.telegram_bot` (long polling, alohida jarayon).
 """
 from __future__ import annotations
 
+import html
 import json
 import logging
 import os
@@ -24,6 +25,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings, today
+from app.cyr import to_cyr
 from app.deps import Period
 from app.errors import AppError
 from app.models import User
@@ -33,12 +35,11 @@ log = logging.getLogger("tikuv.telegram")
 # httpx so'rov URL ini (unda bot tokeni bor) jurnalga yozmasin.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-MONTHS = ["yanvar", "fevral", "mart", "aprel", "may", "iyun", "iyul", "avgust", "sentabr", "oktabr", "noyabr",
-          "dekabr"]
-WEEKDAYS = ["Dushanba", "Seshanba", "Chorshanba", "Payshanba", "Juma", "Shanba", "Yakshanba"]
+MONTHS = ["январ", "феврал", "март", "апрел", "май", "июн", "июл", "август", "сентябр", "октябр", "ноябр", "декабр"]
+WEEKDAYS = ["Душанба", "Сешанба", "Чоршанба", "Пайшанба", "Жума", "Шанба", "Якшанба"]
 
 CONTACT_KB = {
-    "keyboard": [[{"text": "📱 Raqamimni yuborish", "request_contact": True}]],
+    "keyboard": [[{"text": "📱 Рақамимни юбориш", "request_contact": True}]],
     "resize_keyboard": True,
     "one_time_keyboard": True,
 }
@@ -51,7 +52,7 @@ def _n(v: int) -> str:
 
 
 def _som(v: int) -> str:
-    return f"{_n(v)} so'm"
+    return f"{_n(v)} сўм"
 
 
 def _day(d: date) -> str:
@@ -65,30 +66,30 @@ def build_report(db: Session, day: date) -> str:
     data = overview(Period(from_=day, to=day), None, None, db)
     t = data["totals"]
     lines = [
-        "📊 <b>Kunlik hisobot</b>",
-        f"🗓 {_day(day)}",
+        "📊 <b>КУНЛИК ҲИСОБОТ</b>",
+        f"🗓 <b>{_day(day)}</b>",
         "",
-        f"✂️ Ishlab chiqarildi: <b>{_n(t['produced_qty'])} dona</b>",
-        f"🛍 Sotildi: <b>{_n(t['sold_qty'])} dona</b> ({_n(t['sales_count'])} ta sotuv)",
-        f"💰 Tushum: <b>{_som(t['revenue_uzs'])}</b>",
-        f"🏷 Sotilgan mahsulot tannarxi: {_som(t['cost_of_goods_uzs'])}",
-        f"📈 Sof foyda: <b>{_som(t['net_profit_uzs'])}</b>",
+        f"✂️ <b>Ишлаб чиқарилди: {_n(t['produced_qty'])} дона</b>",
+        f"🛍 <b>Сотилди: {_n(t['sold_qty'])} дона</b> ({_n(t['sales_count'])} та сотув)",
+        f"💰 <b>Тушум: {_som(t['revenue_uzs'])}</b>",
+        f"🏷 <b>Сотилган маҳсулот таннархи: {_som(t['cost_of_goods_uzs'])}</b>",
+        f"📈 <b>Соф фойда: {_som(t['net_profit_uzs'])}</b>",
         "",
-        f"🧵 Xomashyo xaridi: {_som(t['raw_purchase_uzs'])}",
-        f"🧾 Xarajatlar: {_som(t['expenses_uzs'])}",
-        f"👷 Ish haqi (hisoblangan): {_som(t['wages_uzs'])}",
-        f"💵 Sodda foyda: <b>{_som(t['simple_profit_uzs'])}</b>",
+        f"🧵 <b>Хомашё хариди: {_som(t['raw_purchase_uzs'])}</b>",
+        f"🧾 <b>Харажатлар: {_som(t['expenses_uzs'])}</b>",
+        f"👷 <b>Иш ҳақи (ҳисобланган): {_som(t['wages_uzs'])}</b>",
+        f"💵 <b>Содда фойда: {_som(t['simple_profit_uzs'])}</b>",
     ]
     busy = [r for r in data["by_filial"]
             if any(r[k] for k in ("produced_qty", "sold_qty", "revenue_uzs", "raw_purchase_uzs", "expenses_uzs",
                                   "wages_uzs"))]
     if busy:
-        lines += ["", "🏭 <b>Filiallar</b>"]
+        lines += ["", "🏭 <b>ФИЛИАЛЛАР</b>"]
         for r in busy:
-            lines.append(f"• {r['filial_name']}: {_n(r['produced_qty'])} dona ishlab chiqarildi, "
-                         f"{_n(r['sold_qty'])} dona sotildi, tushum {_som(r['revenue_uzs'])}")
+            lines.append(f"• <b>{html.escape(to_cyr(r['filial_name']))}</b>: {_n(r['produced_qty'])} дона ишлаб "
+                         f"чиқарилди, {_n(r['sold_qty'])} дона сотилди, тушум {_som(r['revenue_uzs'])}")
     if not any(t[k] for k in ("produced_qty", "sold_qty", "raw_purchase_uzs", "expenses_uzs", "wages_uzs")):
-        lines += ["", "Bugun hech narsa kiritilmagan."]
+        lines += ["", "<b>Бугун ҳеч нарса киритилмаган.</b>"]
     return "\n".join(lines)
 
 
@@ -146,25 +147,25 @@ def handle_update(db: Session, update: dict) -> list[Reply]:
 
     if contact:
         if contact.get("user_id") != sender.get("id"):
-            return [Reply(chat_id, "Faqat o'zingizning raqamingizni tugma orqali yuboring.", CONTACT_KB)]
+            return [Reply(chat_id, "<b>Фақат ўзингизнинг рақамингизни тугма орқали юборинг.</b>", CONTACT_KB)]
         user = _boss_by_phone(db, contact.get("phone_number", ""))
         if user is None:
-            return [Reply(chat_id, "Bu raqam boshliq sifatida ro'yxatda yo'q. Hisobot faqat boshliqqa yuboriladi.\n\n"
-                                   "Ilovani ochish uchun pastdagi «Ochish» tugmasini bosing.", NO_KB)]
+            return [Reply(chat_id, "<b>Бу рақам бошлиқ сифатида рўйхатда йўқ.</b>\n\n"
+                                   "Иловани очиш учун пастдаги <b>«Очиш»</b> тугмасини босинг.", NO_KB)]
         links[chat_id] = user.id
         save_links(links)
         log.info("Telegram ulandi: user=%s chat=%s", user.id, chat_id)
         hh = f"{settings.telegram_report_hour:02d}:{settings.telegram_report_minute:02d}"
-        return [Reply(chat_id, f"✅ {user.full_name}, siz ulandingiz. Har kuni soat {hh} da kunlik hisobot shu yerga "
-                               "keladi.\n\nIlovani ochish uchun pastdagi «Ochish» tugmasini bosing.", NO_KB)]
+        name = html.escape(to_cyr(user.full_name))
+        return [Reply(chat_id, f"✅ <b>{name}, сиз уландингиз.</b>\n\nҲар куни соат <b>{hh}</b> да кунлик ҳисобот шу "
+                               "ерга келади.\n\nИловани очиш учун пастдаги <b>«Очиш»</b> тугмасини босинг.", NO_KB)]
 
     if chat_id in links and _active_boss(db, links[chat_id]):
         hh = f"{settings.telegram_report_hour:02d}:{settings.telegram_report_minute:02d}"
-        return [Reply(chat_id, f"Siz ulangansiz — har kuni soat {hh} da hisobot keladi.\n\n"
-                               "Ilovani ochish uchun pastdagi «Ochish» tugmasini bosing.")]
-    return [Reply(chat_id, "Assalomu alaykum! Bu Tikuv sexi boti.\n\nIlovani ochish uchun pastdagi «Ochish» "
-                           "tugmasini bosing.\n\nBoshliq bo'lsangiz, kunlik hisobot olish uchun "
-                           "«📱 Raqamimni yuborish» tugmasini bosing.", CONTACT_KB)]
+        return [Reply(chat_id, f"<b>Сиз улангансиз.</b> Ҳар куни соат <b>{hh}</b> да ҳисобот келади.\n\n"
+                               "Иловани очиш учун пастдаги <b>«Очиш»</b> тугмасини босинг.")]
+    return [Reply(chat_id, "<b>Ассалому алайкум!</b>\n\nИловани очиш учун пастдаги <b>«Очиш»</b> тугмасини "
+                           "босинг.", CONTACT_KB)]
 
 
 class BotApi:

@@ -36,21 +36,21 @@ def test_start_asks_for_contact():
 
 def test_boss_links_by_own_contact(links_file):
     r = run(upd(contact={"user_id": 111, "phone_number": "+998900000000"}))
-    assert "ulandingiz" in r[0].text
+    assert "уландингиз" in r[0].text
     assert json.loads(links_file.read_text())  # faylga yozildi
     assert list(load_links().keys()) == [111]
     # qayta /start — ulangan deb javob
-    assert "ulangansiz" in run(upd(text="/start"))[0].text
+    assert "Сиз улангансиз" in run(upd(text="/start"))[0].text
 
 
 def test_foreign_contact_rejected():
     r = run(upd(contact={"user_id": 999, "phone_number": "998900000000"}))
-    assert "o'zingizning" in r[0].text and load_links() == {}
+    assert "ўзингизнинг" in r[0].text and load_links() == {}
 
 
 def test_non_boss_rejected(staff):
     r = run(upd(contact={"user_id": 111, "phone_number": "998900000005"}))  # sotuvchi
-    assert "ro'yxatda yo'q" in r[0].text and load_links() == {}
+    assert "рўйхатда йўқ" in r[0].text and load_links() == {}
 
 
 def test_groups_ignored():
@@ -74,8 +74,8 @@ def test_daily_report_sent_to_linked_boss():
     with SessionLocal() as db:
         assert send_daily(db, api) == 1
         text = build_report(db, today())
-    assert api.sent[0].chat_id == 222 and "Kunlik hisobot" in api.sent[0].text
-    assert "Tushum" in text and "so'm" in text
+    assert api.sent[0].chat_id == 222 and "КУНЛИК ҲИСОБОТ" in api.sent[0].text
+    assert "Тушум" in text and "сўм" in text
 
 
 def test_blocked_bot_unlinks():
