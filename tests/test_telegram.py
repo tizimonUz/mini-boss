@@ -31,7 +31,8 @@ def run(u):
 
 def test_start_asks_for_contact():
     r = run(upd(text="/start"))
-    assert len(r) == 1 and r[0].markup["keyboard"][0][0]["request_contact"] is True
+    assert len(r) == 2 and r[0].markup["keyboard"][0][0]["request_contact"] is True
+    assert r[1].markup["inline_keyboard"][0][0]["web_app"]["url"].endswith("/app/")
 
 
 def test_boss_links_by_own_contact(links_file):

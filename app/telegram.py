@@ -44,6 +44,9 @@ CONTACT_KB = {
     "one_time_keyboard": True,
 }
 NO_KB = {"remove_keyboard": True}
+APP_URL = "https://189-74-101-44.sslip.io/app/"
+OPEN_TEXT = "Иловани очиш учун қуйидаги тугмани босинг 👇"
+OPEN_KB = {"inline_keyboard": [[{"text": "📱 ИЛОВАНИ ОЧИШ", "web_app": {"url": APP_URL}}]]}
 
 
 def _n(v: int) -> str:
@@ -150,22 +153,23 @@ def handle_update(db: Session, update: dict) -> list[Reply]:
             return [Reply(chat_id, "<b>Фақат ўзингизнинг рақамингизни тугма орқали юборинг.</b>", CONTACT_KB)]
         user = _boss_by_phone(db, contact.get("phone_number", ""))
         if user is None:
-            return [Reply(chat_id, "<b>Бу рақам бошлиқ сифатида рўйхатда йўқ.</b>\n\n"
-                                   "Иловани очиш учун пастдаги <b>«Очиш»</b> тугмасини босинг.", NO_KB)]
+            return [Reply(chat_id, "<b>Бу рақам бошлиқ сифатида рўйхатда йўқ.</b>", NO_KB),
+                    Reply(chat_id, OPEN_TEXT, OPEN_KB)]
         links[chat_id] = user.id
         save_links(links)
         log.info("Telegram ulandi: user=%s chat=%s", user.id, chat_id)
         hh = f"{settings.telegram_report_hour:02d}:{settings.telegram_report_minute:02d}"
         name = html.escape(to_cyr(user.full_name))
         return [Reply(chat_id, f"✅ <b>{name}, сиз уландингиз.</b>\n\nҲар куни соат <b>{hh}</b> да кунлик ҳисобот шу "
-                               "ерга келади.\n\nИловани очиш учун пастдаги <b>«Очиш»</b> тугмасини босинг.", NO_KB)]
+                               "ерга келади.", NO_KB),
+                Reply(chat_id, OPEN_TEXT, OPEN_KB)]
 
     if chat_id in links and _active_boss(db, links[chat_id]):
         hh = f"{settings.telegram_report_hour:02d}:{settings.telegram_report_minute:02d}"
-        return [Reply(chat_id, f"<b>Сиз улангансиз.</b> Ҳар куни соат <b>{hh}</b> да ҳисобот келади.\n\n"
-                               "Иловани очиш учун пастдаги <b>«Очиш»</b> тугмасини босинг.")]
-    return [Reply(chat_id, "<b>Ассалому алайкум!</b>\n\nИловани очиш учун пастдаги <b>«Очиш»</b> тугмасини "
-                           "босинг.", CONTACT_KB)]
+        return [Reply(chat_id, f"<b>Сиз улангансиз.</b> Ҳар куни соат <b>{hh}</b> да ҳисобот келади."),
+                Reply(chat_id, OPEN_TEXT, OPEN_KB)]
+    return [Reply(chat_id, "<b>Ассалому алайкум!</b>", CONTACT_KB),
+            Reply(chat_id, OPEN_TEXT, OPEN_KB)]
 
 
 class BotApi:
