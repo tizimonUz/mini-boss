@@ -60,7 +60,7 @@ def test_full_chain(boss, shop):
     assert d["status"] == "done"
     assert all(s["waiting"] in (0, None) for s in d["stages"])
     stock = ok(boss.get("/stock", filial_id=1))
-    assert stock == [{"filial_id": 1, "model_id": m["id"], "model_name": "Futbolka", "qty": 98}]
+    assert stock == [{"filial_id": 1, "model_id": m["id"], "model_name": "Futbolka", "color": None, "qty": 98}]
     moves = ok(boss.get("/stock/moves", reason="production"))
     assert moves["total"] == 3 and sum(x["qty_delta"] for x in moves["items"]) == 98
 
@@ -212,7 +212,7 @@ def test_batch_list_progress(boss, shop):
     item = ok(boss.get("/batches"))["items"][0]
     prog = {p["stage"]: p for p in item["progress"]}
     assert "piston" not in prog  # pistonsiz model
-    assert prog["bichuv"] == {"stage": "bichuv", "done": 30, "brak": 0, "waiting": None}
+    assert prog["bichuv"] == {"stage": "bichuv", "done": 30, "brak": 0, "in_process": 0, "waiting": None}
     assert prog["overlok"]["waiting"] == 10 and prog["tikuv"]["waiting"] == 20
 
 
@@ -287,3 +287,146 @@ def test_parallel_stage_works(boss, live_server):
         t.join()
     assert sorted(results) == [201, 409, 409], results
     assert stages_of(ok(boss.get(f"/batches/{b['id']}")))["overlok"]["done"] == 6
+
+
+def route(api, batch_id, stage, qty, worker_id, nxt, model_id=None):
+    body = {"stage": stage, "date": d0(), "next_stage": nxt, "entries": [{"worker_id": worker_id, "qty": qty}]}
+    if model_id:
+        body["model_id"] = model_id
+    return api.post(f"/batches/{batch_id}/stage-works", body)
+
+
+def test_free_routing_and_split(boss, shop):
+    """Har topshirishda keyingi bo'lim tanlanadi; ish bo'linib turli bo'limlarga ketadi, tartib erkin."""
+    b, w, m = shop["batch"], shop["w"], shop["model"]
+    ok(route(boss, b["id"], "bichuv", 100, w["bichuv"]["id"], "overlok", m["id"]), 201)
+    # overlokdan 60 tasi raspaga, 40 tasi to'g'ridan-to'g'ri chistkaga
+    ok(route(boss, b["id"], "overlok", 60, w["overlok"]["id"], "raspa"), 201)
+    ok(route(boss, b["id"], "overlok", 40, w["overlok"]["id"], "chistka"), 201)
+    st = stages_of(ok(boss.get(f"/batches/{b['id']}")))
+    assert st["overlok"]["waiting"] == 0 and st["raspa"]["waiting"] == 60 and st["chistka"]["waiting"] == 40
+    assert st["tikuv"]["waiting"] == 0 and st["raspa"]["received"] == 60
+    # raspadan keyin tikuvga (orqaga qaytish ham mumkin), tikuvdan chistkaga
+    ok(route(boss, b["id"], "raspa", 60, w["raspa"]["id"], "tikuv"), 201)
+    ok(route(boss, b["id"], "tikuv", 60, w["tikuv"]["id"], "chistka"), 201)
+    st = stages_of(ok(boss.get(f"/batches/{b['id']}")))
+    assert st["chistka"]["waiting"] == 100 and st["chistka"]["received"] == 100
+    err(work(boss, b["id"], "chistka", 101, w["chistka"]["id"]), 409, "STAGE_QTY_EXCEEDED")
+    err(route(boss, b["id"], "chistka", 10, w["chistka"]["id"], "piston"), 409, "STAGE_DISABLED")
+    err(route(boss, b["id"], "chistka", 10, w["chistka"]["id"], "bichuv"), 422)
+    ok(route(boss, b["id"], "chistka", 100, w["chistka"]["id"], "upakovka"), 201)
+    err(route(boss, b["id"], "upakovka", 10, w["upakovka"]["id"], "dazmol"), 422)
+    st = stages_of(ok(boss.get(f"/batches/{b['id']}")))
+    assert st["dazmol"]["waiting"] == 0 and st["upakovka"]["waiting"] == 100
+    ok(work(boss, b["id"], "upakovka", 100, w["upakovka"]["id"]), 201)
+    d = ok(boss.get(f"/batches/{b['id']}"))
+    assert d["status"] == "done" and ok(boss.get("/stock", filial_id=1))[0]["qty"] == 100
+    nexts = {(x["stage"], x["qty"]): x["next_stage"] for x in d["works"]}
+    assert nexts[("overlok", 60)] == "raspa" and nexts[("upakovka", 100)] is None
+
+
+def test_routing_edit_and_delete(boss, shop):
+    b, w, m = shop["batch"], shop["w"], shop["model"]
+    ok(work(boss, b["id"], "bichuv", 50, w["bichuv"]["id"], m["id"]), 201)
+    r = ok(route(boss, b["id"], "overlok", 50, w["overlok"]["id"], "chistka"), 201)
+    wid = r["works"][0]["id"]
+    ok(work(boss, b["id"], "chistka", 20, w["chistka"]["id"]), 201)
+    # chistkada 20 tasi bajarilgan: yo'nalishni o'zgartirib bo'lmaydi (chistkaga kelgan 0 bo'lib qoladi)
+    err(boss.patch(f"/stage-works/{wid}", {"next_stage": "tikuv"}), 409, "STAGE_QTY_EXCEEDED")
+    err(boss.patch(f"/stage-works/{wid}", {"qty": 10}), 409, "STAGE_QTY_EXCEEDED")
+    ok(boss.patch(f"/stage-works/{wid}", {"qty": 30}))
+    st = stages_of(ok(boss.get(f"/batches/{b['id']}")))
+    assert st["chistka"]["waiting"] == 10 and st["overlok"]["waiting"] == 20
+    err(boss.delete(f"/stage-works/{wid}"), 409, "STAGE_QTY_EXCEEDED")
+
+
+def test_old_records_follow_model_order(boss, shop):
+    """next_stage berilmasa — modeldagi tartib bo'yicha keyingi yoqilgan bo'lim (eski ilovalar ham ishlaydi)."""
+    b, w, m = shop["batch"], shop["w"], shop["model"]
+    ok(work(boss, b["id"], "bichuv", 10, w["bichuv"]["id"], m["id"]), 201)
+    r = ok(work(boss, b["id"], "overlok", 10, w["overlok"]["id"]), 201)
+    assert r["works"][0]["next_stage"] == "tikuv"
+    assert stages_of(r["batch"])["tikuv"]["waiting"] == 10
+
+
+def test_in_process_three_states(boss, shop):
+    """Bo'limda: Berildi → Jarayonda (hodimda) → Bajarildi."""
+    b, w, m = shop["batch"], shop["w"], shop["model"]
+    ok(work(boss, b["id"], "bichuv", 100, w["bichuv"]["id"], m["id"]), 201)
+    second = make_worker(boss, 1, "overlok", "Ikkinchi overlokchi")
+    d = ok(boss.post(f"/batches/{b['id']}/takes", {"stage": "overlok", "date": d0(), "entries": [
+        {"worker_id": w["overlok"]["id"], "qty": 30}, {"worker_id": second["id"], "qty": 20}]}), 201)
+    st = stages_of(d)["overlok"]
+    assert (st["received"], st["in_process"], st["done"], st["waiting"]) == (100, 50, 0, 50)
+    assert {x["worker_name"]: x["qty"] for x in st["in_process_by"]} == {"Overlok ishchi": 30,
+                                                                         "Ikkinchi overlokchi": 20}
+    err(boss.post(f"/batches/{b['id']}/takes", {"stage": "overlok", "date": d0(), "entries": [
+        {"worker_id": second["id"], "qty": 51}]}), 409, "STAGE_QTY_EXCEEDED")
+    err(boss.post(f"/batches/{b['id']}/takes", {"stage": "bichuv", "date": d0(), "entries": [
+        {"worker_id": w["bichuv"]["id"], "qty": 1}]}), 422)
+    # hodim bajardi: avval o'zidagi jarayondagi ishdan ayriladi
+    r = ok(work(boss, b["id"], "overlok", 25, w["overlok"]["id"]), 201)
+    st = stages_of(r["batch"])["overlok"]
+    assert (st["in_process"], st["done"], st["waiting"]) == (25, 25, 50)
+    # o'zida 5 ta + kutayotgan 50 ta = ko'pi bilan 55
+    err(work(boss, b["id"], "overlok", 56, w["overlok"]["id"]), 409, "STAGE_QTY_EXCEEDED")
+    ok(work(boss, b["id"], "overlok", 55, w["overlok"]["id"]), 201)
+    d = ok(boss.get(f"/batches/{b['id']}"))
+    st = stages_of(d)["overlok"]
+    assert (st["in_process"], st["done"], st["waiting"]) == (20, 80, 0)
+    lst = ok(boss.get("/batches", filial_id=1))["items"][0]["progress"]
+    assert next(p for p in lst if p["stage"] == "overlok")["in_process"] == 20
+    # ikkinchisining olgani bekor qilinadi — yana kutmoqda
+    tid = next(t["id"] for t in d["takes"] if t["worker_id"] == second["id"])
+    ok(boss.delete(f"/takes/{tid}"))
+    st = stages_of(ok(boss.get(f"/batches/{b['id']}")))["overlok"]
+    assert (st["in_process"], st["waiting"]) == (0, 20)
+
+
+def test_worker_centric_flow(boss, shop):
+    """Bo'lim → hodim: bichuvchiga mato+model, boshqalarga model+dona; bugungi Berildi/Jarayonda/Bajarildi."""
+    w, m, raw = shop["w"], shop["model"], shop["raw"]
+    cutter = w["bichuv"]["id"]
+    b = ok(boss.post("/batches", {"filial_id": 1, "model_id": m["id"], "worker_id": cutter,
+                                  "materials": [{"raw_material_id": raw["id"], "kg": "20"}]}), 201)
+    err(boss.post("/batches", {"filial_id": 1, "model_id": m["id"], "worker_id": w["tikuv"]["id"],
+                               "materials": [{"raw_material_id": raw["id"], "kg": "1"}]}), 422)
+    row = ok(boss.get("/production/stages/bichuv/workers", filial_id=1))
+    me = next(r for r in row if r["worker_id"] == cutter)
+    assert (me["given"], me["given_kg"], me["in_process"], me["done"]) == (1, "20.000", 1, 0)
+    assert me["cut_jobs"][0]["batch_id"] == b["id"] and me["cut_jobs"][0]["model_name"] == "Futbolka"
+    ok(route(boss, b["id"], "bichuv", 80, cutter, "overlok"), 201)
+    me = next(r for r in ok(boss.get("/production/stages/bichuv/workers", filial_id=1)) if r["worker_id"] == cutter)
+    assert (me["in_process"], me["done"]) == (0, 80)
+    # ikkinchi ish ham (eskisidan boshlab taqsimlanadi)
+    b2 = shop["batch"]
+    ok(work(boss, b2["id"], "bichuv", 30, cutter, m["id"]), 201)
+    assert ok(boss.get("/production/stages/overlok/waiting", filial_id=1)) == [
+        {"model_id": m["id"], "model_name": "Futbolka", "color": None, "qty": 110}]
+    ov = w["overlok"]["id"]
+    r = ok(boss.post("/production/give", {"stage": "overlok", "worker_id": ov, "model_id": m["id"], "qty": 100,
+                                          "date": d0()}), 201)
+    assert len(r["batches"]) == 2
+    err(boss.post("/production/give", {"stage": "overlok", "worker_id": ov, "model_id": m["id"], "qty": 11,
+                                       "date": d0()}), 409, "STAGE_QTY_EXCEEDED")
+    err(boss.post("/production/give", {"stage": "overlok", "worker_id": w["tikuv"]["id"], "model_id": m["id"],
+                                       "qty": 1, "date": d0()}), 422)
+    me = next(r for r in ok(boss.get("/production/stages/overlok/workers", filial_id=1)) if r["worker_id"] == ov)
+    assert (me["given"], me["in_process"], me["done"]) == (100, 100, 0)
+    assert me["in_process_by_model"][0]["qty"] == 100
+    ok(boss.post("/production/done", {"stage": "overlok", "worker_id": ov, "model_id": m["id"], "qty": 90,
+                                      "date": d0(), "next_stage": "chistka"}), 201)
+    me = next(r for r in ok(boss.get("/production/stages/overlok/workers", filial_id=1)) if r["worker_id"] == ov)
+    assert (me["given"], me["in_process"], me["done"]) == (100, 10, 90)
+    st = {s["stage"]: s for s in ok(boss.get("/production/stages", filial_id=1))}
+    assert st["overlok"]["waiting"] == 10 and st["overlok"]["in_process"] == 10 and st["overlok"]["done_today"] == 90
+    assert st["chistka"]["waiting"] == 90 and st["tikuv"]["waiting"] == 0
+    # 10 jarayonda + 10 kutmoqda = 20 dan oshmaydi
+    err(boss.post("/production/done", {"stage": "overlok", "worker_id": ov, "model_id": m["id"], "qty": 21,
+                                       "date": d0(), "next_stage": "chistka"}), 409, "STAGE_QTY_EXCEEDED")
+    up = w["upakovka"]["id"]
+    ok(boss.post("/production/done", {"stage": "chistka", "worker_id": w["chistka"]["id"], "model_id": m["id"],
+                                      "qty": 90, "date": d0(), "next_stage": "upakovka"}), 201)
+    ok(boss.post("/production/done", {"stage": "upakovka", "worker_id": up, "model_id": m["id"], "qty": 90,
+                                      "date": d0()}), 201)
+    assert ok(boss.get("/stock", filial_id=1))[0]["qty"] == 90

@@ -160,6 +160,8 @@ class Batch(Base, Business):
     seq: Mapped[int] = mapped_column(Integer, nullable=False)
     filial_id: Mapped[int] = mapped_column(ForeignKey("filials.id"), nullable=False, index=True)
     model_id: Mapped[int | None] = mapped_column(ForeignKey("models.id"), index=True)
+    # Mato berilgan bichuvchi (hodim orqali ish berishda). NULL — eski yozuv.
+    worker_id: Mapped[int | None] = mapped_column(ForeignKey("workers.id"), index=True)
     cut_qty: Mapped[int | None] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(10), default="open", nullable=False)
     note: Mapped[str | None] = mapped_column(String(500))
@@ -181,9 +183,23 @@ class StageWork(Base, Business):
     batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id"), nullable=False)
     stage: Mapped[str] = mapped_column(String(20), nullable=False)
     worker_id: Mapped[int] = mapped_column(ForeignKey("workers.id"), nullable=False)
+    # Topshirilgan keyingi bo'lim. NULL — eski yozuv (modeldagi tartib bo'yicha keyingisi); upakovkada doim NULL.
+    next_stage: Mapped[str | None] = mapped_column(String(20))
     qty: Mapped[int] = mapped_column(Integer, nullable=False)
     rate_uzs: Mapped[int] = mapped_column(BigInteger, nullable=False)
     amount_uzs: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+
+
+class StageTake(Base, Business):
+    """Jarayonga o'tkazish: hodim bo'limdagi kutayotgan ishdan qty donasini oldi (hali bajarilmagan).
+    Hodimning jarayondagi soni = olgan − shu bo'limda bajargan (0 dan kam emas)."""
+    __tablename__ = "stage_takes"
+    __table_args__ = (Index("ix_stage_takes_batch_stage", "batch_id", "stage"),)
+    batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id"), nullable=False)
+    stage: Mapped[str] = mapped_column(String(20), nullable=False)
+    worker_id: Mapped[int] = mapped_column(ForeignKey("workers.id"), nullable=False)
+    qty: Mapped[int] = mapped_column(Integer, nullable=False)
     date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
 
 
@@ -204,6 +220,8 @@ class StockBalance(Base, Timestamps):
     location: Mapped[str] = mapped_column(String(10), nullable=False)
     filial_id: Mapped[int | None] = mapped_column(ForeignKey("filials.id"))
     loc_key: Mapped[str] = mapped_column(String(10), nullable=False)
+    # location = "seller": omborchi sotuvchiga bergan, hali sotilmagan mahsulot (loc_key = "S<filial>U<user>").
+    seller_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     model_id: Mapped[int] = mapped_column(ForeignKey("models.id"), nullable=False)
     qty: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
@@ -213,6 +231,7 @@ class StockMove(Base, Timestamps):
     __table_args__ = (Index("ix_stock_moves_loc", "location", "filial_id", "model_id"),)
     location: Mapped[str] = mapped_column(String(10), nullable=False)
     filial_id: Mapped[int | None] = mapped_column(ForeignKey("filials.id"))
+    seller_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     model_id: Mapped[int] = mapped_column(ForeignKey("models.id"), nullable=False)
     qty_delta: Mapped[int] = mapped_column(Integer, nullable=False)
     reason: Mapped[str] = mapped_column(String(20), nullable=False)
@@ -253,6 +272,8 @@ class SaleItem(Base, Timestamps):
     sale_id: Mapped[int] = mapped_column(ForeignKey("sales.id"), nullable=False, index=True)
     model_id: Mapped[int] = mapped_column(ForeignKey("models.id"), nullable=False, index=True)
     filial_id: Mapped[int] = mapped_column(ForeignKey("filials.id"), nullable=False, index=True)
+    # Sotuvchining o'zidagi (omborchi bergan) mahsulotdan sotilgan bo'lsa — o'sha sotuvchi; NULL — to'g'ri ombordan.
+    seller_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
     qty: Mapped[int] = mapped_column(Integer, nullable=False)
     price: Mapped[Decimal] = mapped_column(USD, nullable=False)
     currency: Mapped[str] = mapped_column(String(3), nullable=False)
@@ -283,6 +304,18 @@ class SalaryPayment(Base, Business):
     worker_id: Mapped[int] = mapped_column(ForeignKey("workers.id"), nullable=False, index=True)
     period: Mapped[str] = mapped_column(String(7), nullable=False)
     amount_uzs: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    note: Mapped[str | None] = mapped_column(String(500))
+
+
+class CurrencyExchange(Base, Business):
+    """Valyuta ayirboshlash: dollar so'mga (usd_to_uzs) yoki so'm dollarga (uzs_to_usd). Kassa $ va so'mda
+    alohida yuritiladi; dollar o'zicha so'mga aylanmaydi — faqat shu yozuv bilan."""
+    __tablename__ = "currency_exchanges"
+    direction: Mapped[str] = mapped_column(String(12), nullable=False)
+    usd_amount: Mapped[Decimal] = mapped_column(USD, nullable=False)
+    rate: Mapped[Decimal] = mapped_column(RATE, nullable=False)
+    uzs_amount: Mapped[int] = mapped_column(BigInteger, nullable=False)
     date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     note: Mapped[str | None] = mapped_column(String(500))
 

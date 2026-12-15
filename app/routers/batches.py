@@ -20,6 +20,7 @@ from app.models import (
     Model,
     RawMaterial,
     StageDefect,
+    StageTake,
     StageWork,
     Worker,
 )
@@ -46,6 +47,8 @@ from app.services.production import (
     load_chain,
     lock_batch,
     refresh_batch,
+    routed_map,
+    worker_maps,
 )
 
 router = APIRouter(tags=["Ishlab chiqarish: partiya, bosqichlar, brak"])
@@ -60,6 +63,7 @@ class MaterialIn(In):
 class BatchIn(In):
     filial_id: int
     model_id: int | None = Field(None, description="Ixtiyoriy; bichuvdagi birinchi yozuvda majburiy")
+    worker_id: int | None = Field(None, description="Mato berilgan bichuvchi (hodim orqali ish berish)")
     materials: list[MaterialIn] = Field(min_length=1, max_length=50)
     note: Note | None = None
     model_config = {"json_schema_extra": {"examples": [{
@@ -80,6 +84,9 @@ class EntryIn(In):
 class StageWorksIn(In):
     stage: StageCode
     date: date
+    next_stage: StageCode | None = Field(
+        None, description="Qaysi bo'limga topshirildi. Berilmasa — modeldagi tartib bo'yicha keyingisi. "
+                          "Upakovkada berilmaydi (omborga tushadi).")
     model_id: int | None = Field(None, description="Bichuvdagi birinchi yozuvda majburiy")
     entries: list[EntryIn] = Field(min_length=1, max_length=100)
     model_config = {"json_schema_extra": {"examples": [{
@@ -91,6 +98,7 @@ class StageWorkPatch(In):
     worker_id: int | None = None
     qty: Qty | None = None
     date: Day | None = None
+    next_stage: StageCode | None = None
 
 
 class DefectIn(In):
@@ -109,9 +117,18 @@ class MaterialOut(Out):
     kg: KgOut
 
 
+class WorkerQty(Out):
+    worker_id: int
+    worker_name: str | None = None
+    qty: int
+
+
 class StageState(Out):
     stage: StageCode
     name: str
+    received: int | None = Field(None, description="Berildi: shu bo'limga topshirilgan jami (bichuv uchun null)")
+    in_process: int = Field(0, description="Jarayonda: hodimlar olgan, hali bajarilmagan")
+    in_process_by: list[WorkerQty] = Field(default_factory=list, description="Jarayonda — qaysi hodimda nechta")
     done: int
     brak: int
     waiting: int | None = Field(description="Bichuv uchun null")
@@ -124,6 +141,7 @@ class WorkOut(Out):
     worker_id: int
     worker_name: str | None = None
     qty: int
+    next_stage: StageCode | None = Field(None, description="Topshirilgan bo'lim (upakovkada null — omborga)")
     rate_uzs: int
     amount_uzs: int
     date: date
@@ -150,6 +168,8 @@ class BatchOut(Out):
     model_name: str | None = None
     cut_qty: int | None
     status: str
+    worker_id: int | None = None
+    worker_name: str | None = None
     note: str | None
     total_kg: KgOut = Decimal("0")
     materials: list[MaterialOut] = []
@@ -163,6 +183,7 @@ class StageProgress(Out):
     stage: StageCode
     done: int
     brak: int
+    in_process: int = 0
     waiting: int | None = Field(description="Bichuv uchun null")
 
 
@@ -192,9 +213,30 @@ class CostOut(Out):
     available_qty: int
 
 
+class TakeOut(Out):
+    id: int
+    batch_id: int
+    stage: StageCode
+    worker_id: int
+    worker_name: str | None = None
+    qty: int
+    date: date
+    created_by: int | None
+    created_at: TkDateTime
+
+
+class TakesIn(In):
+    stage: StageCode
+    date: date
+    entries: list[EntryIn] = Field(min_length=1, max_length=100)
+    model_config = {"json_schema_extra": {"examples": [{
+        "stage": "tikuv", "date": "2026-12-16", "entries": [{"worker_id": 7, "qty": 50}]}]}}
+
+
 class BatchDetail(BatchOut):
     stages: list[StageState]
     works: list[WorkOut]
+    takes: list[TakeOut] = Field(default_factory=list, description="Jarayonga o'tkazish yozuvlari")
     defects: list[DefectOut]
     cost: CostOut | None = Field(None, description="Tannarx (faqat boshliqqa, boshqalarga null)")
 
@@ -237,15 +279,48 @@ def _materials(db: Session, batch: Batch) -> list[MaterialOut]:
 def batch_out(db: Session, b: Batch) -> BatchOut:
     m = _model(db, b.model_id)
     mats = _materials(db, b)
+    cutter = db.get(Worker, b.worker_id) if b.worker_id else None
     return BatchOut(id=b.id, code=b.code, filial_id=b.filial_id, model_id=b.model_id, model_name=m.name if m else None,
-                    cut_qty=b.cut_qty, status=b.status, note=b.note, total_kg=sum((x.kg for x in mats), Decimal("0")),
+                    cut_qty=b.cut_qty, status=b.status, worker_id=b.worker_id,
+                    worker_name=cutter.full_name if cutter else None, note=b.note, total_kg=sum((x.kg for x in mats), Decimal("0")),
                     materials=mats, created_by=b.created_by, created_at=b.created_at)
 
 
-def _work_out(w: StageWork, names: dict[int, str]) -> WorkOut:
+def _work_out(w: StageWork, names: dict[int, str], chain: Chain | None = None) -> WorkOut:
     out = WorkOut.model_validate(w)
     out.worker_name = names.get(w.worker_id)
+    if out.next_stage is None and chain is not None:
+        out.next_stage = chain.default_next(w.stage)
     return out
+
+
+def _check_next(chain: Chain, stage: str, nxt: str | None) -> str | None:
+    """Topshiriladigan bo'limni tekshiradi; berilmasa modeldagi tartib bo'yicha keyingisi."""
+    if stage == "upakovka":
+        if nxt is not None:
+            raise validation("Upakovkadan keyin mahsulot omborga tushadi, bo'lim tanlanmaydi", {"field": "next_stage"})
+        return None
+    if nxt is None:
+        nxt = chain.default_next(stage)
+        if nxt is None:
+            raise validation("Keyingi bo'limni tanlang", {"field": "next_stage"})
+        return nxt
+    if nxt == "bichuv" or nxt == stage:
+        raise validation(f"{STAGE_NAMES[stage]}dan keyin {STAGE_NAMES[nxt]}ga topshirib bo'lmaydi",
+                         {"field": "next_stage"})
+    if nxt not in chain.enabled:
+        raise conflict("STAGE_DISABLED", f"{STAGE_NAMES[nxt]} bo'limi bu modelda o'chirilgan", {"stage": nxt})
+    return nxt
+
+
+def _unroute(chain: Chain, sw: StageWork, qty: int) -> None:
+    """Yozuvning qty donasini zanjirdan olib tashlaydi (o'chirish/kamaytirish uchun)."""
+    chain.done[sw.stage] = chain.done.get(sw.stage, 0) - qty
+    d = chain.done_by.setdefault(sw.stage, {})
+    d[sw.worker_id] = d.get(sw.worker_id, 0) - qty
+    if sw.next_stage is not None:
+        r = chain.routed.setdefault(sw.stage, {})
+        r[sw.next_stage] = r.get(sw.next_stage, 0) - qty
 
 
 def cost_out(c: BatchCost) -> CostOut:
@@ -261,17 +336,30 @@ def batch_detail(db: Session, b: Batch, chain: Chain | None = None, show_cost: b
     chain = chain or load_chain(db, b, m)
     base = batch_out(db, b)
     stages = []
-    for s in chain.enabled:
-        stages.append(StageState(stage=s, name=STAGE_NAMES[s], done=chain.done.get(s, 0), brak=chain.brak.get(s, 0),
-                                 waiting=None if s == "bichuv" else chain.waiting(s)))
     works = db.scalars(select(StageWork).where(StageWork.batch_id == b.id, StageWork.deleted_at.is_(None))
                        .order_by(StageWork.date, StageWork.id)).all()
-    ids = {w.worker_id for w in works}
+    takes = db.scalars(select(StageTake).where(StageTake.batch_id == b.id, StageTake.deleted_at.is_(None))
+                       .order_by(StageTake.date, StageTake.id)).all()
+    ids = {w.worker_id for w in works} | {t.worker_id for t in takes}
     names = dict(db.execute(select(Worker.id, Worker.full_name).where(Worker.id.in_(ids))).all()) if ids else {}
+    for s in chain.stages():
+        by = chain.in_process_by(s)
+        stages.append(StageState(stage=s, name=STAGE_NAMES[s], done=chain.done.get(s, 0), brak=chain.brak.get(s, 0),
+                                 received=None if s == "bichuv" else chain.inflow(s),
+                                 in_process=sum(by.values()),
+                                 in_process_by=[WorkerQty(worker_id=w, worker_name=names.get(w), qty=q)
+                                                for w, q in by.items()],
+                                 waiting=None if s == "bichuv" else chain.waiting(s)))
     defects = db.scalars(select(StageDefect).where(StageDefect.batch_id == b.id, StageDefect.deleted_at.is_(None))
                          .order_by(StageDefect.date, StageDefect.id)).all()
     cost = cost_out(batch_costs(db, [b])[b.id]) if show_cost else None
-    return BatchDetail(**base.model_dump(), stages=stages, works=[_work_out(w, names) for w in works],
+    take_out = []
+    for t in takes:
+        o = TakeOut.model_validate(t)
+        o.worker_name = names.get(t.worker_id)
+        take_out.append(o)
+    return BatchDetail(**base.model_dump(), stages=stages, works=[_work_out(w, names, chain) for w in works],
+                       takes=take_out,
                        defects=[DefectOut.model_validate(d) for d in defects], cost=cost)
 
 
@@ -348,13 +436,17 @@ def _with_progress(db: Session, rows: list[Batch]) -> list[BatchOut]:
                                      .where(StageDefect.batch_id.in_(ids), StageDefect.deleted_at.is_(None))
                                      .group_by(StageDefect.batch_id, StageDefect.stage)):
             brak.setdefault(bid, {})[st] = int(q)
+    routes = routed_map(db, ids)
+    taken, done_by = worker_maps(db, ids)
     out = []
     for b in rows:
         o = batch_out(db, b)
         chain = Chain(enabled=enabled_stages(_model(db, b.model_id)), done=done.get(b.id, {}),
-                      brak=brak.get(b.id, {}))
+                      brak=brak.get(b.id, {}), routed=routes.get(b.id, {}), taken=taken.get(b.id, {}),
+                      done_by=done_by.get(b.id, {}))
         o.progress = [StageProgress(stage=st, done=chain.done.get(st, 0), brak=chain.brak.get(st, 0),
-                                    waiting=None if st == "bichuv" else chain.waiting(st)) for st in chain.enabled]
+                                    in_process=chain.in_process(st),
+                                    waiting=None if st == "bichuv" else chain.waiting(st)) for st in chain.stages()]
         out.append(o)
     return out
 
@@ -369,6 +461,10 @@ def create_batch(data: BatchIn, acc: Access = Depends(access("batches")), db: Se
         raise validation("Filial topilmadi", {"field": "filial_id"})
     if data.model_id is not None:
         _active_model(db, data.model_id)
+    if data.worker_id is not None:
+        cutter = _check_worker(db, data.worker_id, data.filial_id)
+        if cutter.position != "bichuv":
+            raise validation(f"{cutter.full_name} bichuvchi emas", {"field": "worker_id"})
     need: dict[int, Decimal] = {}
     for mat in data.materials:
         need[mat.raw_material_id] = need.get(mat.raw_material_id, Decimal("0")) + mat.kg
@@ -387,7 +483,7 @@ def create_batch(data: BatchIn, acc: Access = Depends(access("batches")), db: Se
             raise e
     seq = (db.scalar(select(func.max(Batch.seq)).where(Batch.filial_id == data.filial_id)) or 0) + 1
     b = Batch(code=f"P{data.filial_id}-{seq:05d}", seq=seq, filial_id=data.filial_id, model_id=data.model_id,
-              status="open", note=data.note, created_by=acc.user.id)
+              worker_id=data.worker_id, status="open", note=data.note, created_by=acc.user.id)
     db.add(b)
     db.flush()
     for rid, kg in sorted(need.items()):
@@ -511,12 +607,14 @@ def add_stage_works(batch_id: int, data: StageWorksIn, acc: Access = Depends(acc
         raise conflict("STAGE_QTY_EXCEEDED", "Avval bichuv yozuvini kiriting",
                        {"stage": data.stage, "available": 0, "requested": sum(e.qty for e in data.entries)})
     chain = load_chain(db, b, m)
-    if data.stage not in chain.enabled:
+    if data.stage not in chain.stages():
         raise conflict("STAGE_DISABLED", f"{STAGE_NAMES[data.stage]} bosqichi bu modelda o'chirilgan",
                        {"stage": data.stage})
+    nxt = _check_next(chain, data.stage, data.next_stage)
     total = sum(e.qty for e in data.entries)
     if data.stage != "bichuv":
-        avail = chain.waiting(data.stage)
+        mine = chain.in_process_by(data.stage)
+        avail = chain.waiting(data.stage) + sum(mine.get(w, 0) for w in {e.worker_id for e in data.entries})
         if total > avail:
             raise conflict("STAGE_QTY_EXCEEDED",
                            f"{STAGE_NAMES[data.stage]}da {avail} ta kutmoqda, {total} ta kiritildi",
@@ -527,7 +625,7 @@ def add_stage_works(batch_id: int, data: StageWorksIn, acc: Access = Depends(acc
     for e in data.entries:
         w = _check_worker(db, e.worker_id, b.filial_id)
         names[w.id] = w.full_name
-        sw = StageWork(batch_id=b.id, stage=data.stage, worker_id=w.id, qty=e.qty, rate_uzs=rate,
+        sw = StageWork(batch_id=b.id, stage=data.stage, next_stage=nxt, worker_id=w.id, qty=e.qty, rate_uzs=rate,
                        amount_uzs=rate * e.qty, date=data.date, created_by=acc.user.id)
         db.add(sw)
         created.append(sw)
@@ -535,15 +633,17 @@ def add_stage_works(batch_id: int, data: StageWorksIn, acc: Access = Depends(acc
     if data.stage == "upakovka":
         for sw in created:
             stock.move(db, acc.user, "filial", b.filial_id, m.id, sw.qty, "production", sw.id, sw.date)
-    chain.done[data.stage] = chain.done.get(data.stage, 0) + total
+    for sw in created:
+        chain.add(sw.stage, sw.qty, nxt, sw.worker_id)
     chain.check()
     refresh_batch(b, chain)
+    to = f" → {STAGE_NAMES[nxt]}" if nxt else ""
     for sw in created:
         audit.log(db, acc.user, "create", "stage_work", sw.id,
-                  f"{STAGE_NAMES[sw.stage]}: {names[sw.worker_id]} — {sw.qty} dona ({b.code})",
+                  f"{STAGE_NAMES[sw.stage]}: {names[sw.worker_id]} — {sw.qty} dona{to} ({b.code})",
                   after=audit.snap(sw), filial_id=b.filial_id)
     db.commit()
-    return StageWorksOut(works=[_work_out(sw, names) for sw in created], batch=batch_detail(db, b, chain, show_cost=acc.user.role == "boss"))
+    return StageWorksOut(works=[_work_out(sw, names, chain) for sw in created], batch=batch_detail(db, b, chain, show_cost=acc.user.role == "boss"))
 
 
 @router.get("/stage-works", response_model=PageOut[WorkOut], summary="Bosqich yozuvlari ro'yxati",
@@ -602,12 +702,23 @@ def patch_stage_work(work_id: int, data: StageWorkPatch, acc: Access = Depends(a
     chain = load_chain(db, b, m)
     if "worker_id" in fields and fields["worker_id"] != sw.worker_id:
         _check_worker(db, fields["worker_id"], b.filial_id, need_active=False)
+        _unroute(chain, sw, sw.qty)
         sw.worker_id = fields["worker_id"]
+        chain.add(sw.stage, sw.qty, sw.next_stage, sw.worker_id)
+        chain.check()
     if "date" in fields:
         sw.date = not_future(fields["date"])
+    if "next_stage" in fields and fields["next_stage"] != (sw.next_stage or chain.default_next(sw.stage)):
+        nxt = _check_next(chain, sw.stage, fields["next_stage"])
+        _unroute(chain, sw, sw.qty)
+        sw.next_stage = nxt
+        chain.add(sw.stage, sw.qty, nxt, sw.worker_id)
+        chain.check()
+        refresh_batch(b, chain)
     if "qty" in fields and fields["qty"] != sw.qty:
         delta = fields["qty"] - sw.qty
-        chain.done[sw.stage] = chain.done.get(sw.stage, 0) + delta
+        _unroute(chain, sw, sw.qty)
+        chain.add(sw.stage, fields["qty"], sw.next_stage, sw.worker_id)
         chain.check()
         if sw.stage == "upakovka" and m is not None:
             if delta < 0:
@@ -621,7 +732,7 @@ def patch_stage_work(work_id: int, data: StageWorkPatch, acc: Access = Depends(a
               f"{STAGE_NAMES[sw.stage]} yozuvini tahrirladi: {worker.full_name if worker else ''} — {sw.qty} dona "
               f"({b.code})", before=before, after=audit.snap(sw), filial_id=b.filial_id)
     db.commit()
-    return _work_out(sw, {sw.worker_id: worker.full_name if worker else ""})
+    return _work_out(sw, {sw.worker_id: worker.full_name if worker else ""}, chain)
 
 
 @router.delete("/stage-works/{work_id}", summary="Bosqich yozuvini o'chirish",
@@ -631,7 +742,7 @@ def delete_stage_work(work_id: int, acc: Access = Depends(access("batches")), db
     sw, b = _locked_work(db, work_id, acc)
     m = _model(db, b.model_id)
     chain = load_chain(db, b, m)
-    chain.done[sw.stage] = chain.done.get(sw.stage, 0) - sw.qty
+    _unroute(chain, sw, sw.qty)
     chain.check()
     if sw.stage == "upakovka" and m is not None:
         _check_batch_unsold(db, b, sw.qty)
@@ -642,6 +753,64 @@ def delete_stage_work(work_id: int, acc: Access = Depends(access("batches")), db
     audit.log(db, acc.user, "delete", "stage_work", sw.id,
               f"{STAGE_NAMES[sw.stage]} yozuvini o'chirdi: {sw.qty} dona ({b.code})", before=before,
               filial_id=b.filial_id)
+    db.commit()
+    return {"ok": True}
+
+
+# ---------- jarayonga o'tkazish ----------
+@router.post("/batches/{batch_id}/takes", response_model=BatchDetail, status_code=201,
+             summary="Jarayonga o'tkazish (hodim ishni oldi)",
+             description="Bo'limda kutayotgan ishdan hodimga beriladi: Berildi → Jarayonda → Bajarildi. Son "
+                         "kutayotgandan oshmaydi (409 STAGE_QTY_EXCEEDED). Bichuvda yo'q. Ish haqi faqat "
+                         "'Bajarildi'dan hisoblanadi; hodim 'Bajarildi' qilganda avval o'zidagi jarayondagi ishdan "
+                         "ayriladi.")
+def add_takes(batch_id: int, data: TakesIn, acc: Access = Depends(access("batches")), db: Session = Depends(get_db)):
+    b = lock_batch(db, batch_id)
+    acc.check_write(b.filial_id)
+    not_future(data.date)
+    if data.stage == "bichuv":
+        raise validation("Bichuvda jarayonga o'tkazish yo'q", {"field": "stage"})
+    m = _model(db, b.model_id)
+    chain = load_chain(db, b, m)
+    if m is None or data.stage not in chain.stages():
+        raise conflict("STAGE_DISABLED", f"{STAGE_NAMES[data.stage]} bosqichi bu modelda o'chirilgan",
+                       {"stage": data.stage})
+    total = sum(e.qty for e in data.entries)
+    avail = chain.waiting(data.stage)
+    if total > avail:
+        raise conflict("STAGE_QTY_EXCEEDED", f"{STAGE_NAMES[data.stage]}da {avail} ta kutmoqda, {total} ta berildi",
+                       {"stage": data.stage, "available": avail, "requested": total})
+    names = {}
+    for e in data.entries:
+        w = _check_worker(db, e.worker_id, b.filial_id)
+        names[w.id] = w.full_name
+        t = StageTake(batch_id=b.id, stage=data.stage, worker_id=w.id, qty=e.qty, date=data.date,
+                      created_by=acc.user.id)
+        db.add(t)
+        db.flush()
+        audit.log(db, acc.user, "create", "stage_take", t.id,
+                  f"Jarayonga: {STAGE_NAMES[t.stage]} — {names[w.id]}, {t.qty} dona ({b.code})",
+                  after=audit.snap(t), filial_id=b.filial_id)
+    db.commit()
+    return batch_detail(db, b, show_cost=acc.user.role == "boss")
+
+
+@router.delete("/takes/{take_id}", summary="Jarayonga o'tkazishni bekor qilish",
+               description="Hodim olgan (hali bajarilmagan) ish yana 'Kutmoqda'ga qaytadi.")
+def delete_take(take_id: int, acc: Access = Depends(access("batches")), db: Session = Depends(get_db)):
+    t = db.scalar(select(StageTake).where(StageTake.id == take_id, StageTake.deleted_at.is_(None)))
+    if t is None:
+        raise not_found("Jarayon yozuvi")
+    b = lock_batch(db, t.batch_id)
+    db.refresh(t)
+    acc.check_write(b.filial_id)
+    check_owner(acc.user, t.created_by)
+    before = audit.snap(t)
+    t.deleted_at = now()
+    db.flush()
+    refresh_batch(b, load_chain(db, b, _model(db, b.model_id)))
+    audit.log(db, acc.user, "delete", "stage_take", t.id, f"Jarayondan qaytardi: {STAGE_NAMES[t.stage]} — "
+              f"{t.qty} dona ({b.code})", before=before, filial_id=b.filial_id)
     db.commit()
     return {"ok": True}
 
@@ -659,10 +828,10 @@ def add_defect(batch_id: int, data: DefectIn, acc: Access = Depends(access("batc
         raise validation("Bichuvda brak yozilmaydi: yaroqli bichilgan sonni kiriting", {"field": "stage"})
     m = _model(db, b.model_id)
     chain = load_chain(db, b, m)
-    if m is not None and data.stage not in chain.enabled:
+    if m is not None and data.stage not in chain.stages():
         raise conflict("STAGE_DISABLED", f"{STAGE_NAMES[data.stage]} bosqichi bu modelda o'chirilgan",
                        {"stage": data.stage})
-    avail = chain.waiting(data.stage) if data.stage in chain.enabled else 0
+    avail = chain.waiting(data.stage) if data.stage in chain.stages() else 0
     if data.qty > avail:
         raise conflict("STAGE_QTY_EXCEEDED", f"{STAGE_NAMES[data.stage]}da {avail} ta kutmoqda, "
                        f"{data.qty} ta brak kiritildi", {"stage": data.stage, "available": avail,

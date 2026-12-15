@@ -12,9 +12,11 @@ from app.idempotency import IdempotencyMiddleware
 from app.routers import (
     auth,
     batches,
+    cash,
     common,
     models_,
     payroll,
+    production,
     sales,
     stats,
     users,
@@ -65,7 +67,7 @@ def create_app() -> FastAPI:
                            expose_headers=["Idempotent-Replayed"])
     prefix = "/api/v1"
     for r in (auth.router, auth.me_router, users.router, common.router, warehouse.router, workers.router,
-              models_.router, batches.router, sales.router, payroll.router, stats.router, stats.activity_router):
+              models_.router, batches.router, production.router, cash.router, sales.router, payroll.router, stats.router, stats.activity_router):
         app.include_router(r, prefix=prefix)
     media = Path(settings.media_dir)
     media.mkdir(parents=True, exist_ok=True)

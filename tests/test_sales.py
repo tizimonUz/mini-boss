@@ -28,7 +28,7 @@ def test_direct_sale_from_filial_stock(staff):
     m = produce(boss, 1, 10, "Umumiy model")
     produce(a2, 2, 5, model=m)
     produce(a3, 3, 8, model=m)
-    assert ok(a2.get("/stock")) == [{"filial_id": 2, "model_id": m["id"], "model_name": "Umumiy model", "qty": 5}]
+    assert ok(a2.get("/stock")) == [{"filial_id": 2, "model_id": m["id"], "model_name": "Umumiy model", "color": None, "qty": 5}]
 
     allst = ok(seller.get("/seller/stock"))[0]
     assert allst["qty"] == 23
@@ -180,3 +180,49 @@ def test_photo_upload(boss):
     err(boss.post(f"/models/{m['id']}/photo", files={"file": ("a.gif", gif.getvalue(), "image/gif")}), 422)
     big = b"\xff\xd8" + b"0" * (5 * 1024 * 1024 + 10)
     err(boss.post(f"/models/{m['id']}/photo", files={"file": ("b.jpg", big, "image/jpeg")}), 413, "FILE_TOO_LARGE")
+
+
+def test_storekeeper_gives_to_seller(staff):
+    """Omborchi sotuvchiga beradi; sotuvchi avval o'zidagidan sotadi; bekor qilinsa o'ziga qaytadi; qaytarish."""
+    boss, store, seller, a2 = staff["boss"], staff["store"], staff["seller"], staff["asst2"]
+    m = produce(boss, 1, 100, "Teddi")
+    ok(boss.patch(f"/models/{m['id']}", {"color": "Qizil"}))
+    sellers = ok(store.get("/stock/sellers"))
+    sid = sellers[0]["id"]
+    assert [s["full_name"] for s in sellers] == ["Seller"]
+    held = ok(store.post("/stock/handovers", {"seller_id": sid, "filial_id": 1, "date": d0(),
+                                              "items": [{"model_id": m["id"], "qty": 60}]}), 201)
+    assert [(h["model_name"], h["color"], h["qty"]) for h in held] == [("Teddi", "Qizil", 60)]
+    assert ok(store.get("/stock"))[0]["qty"] == 40
+    e = err(store.post("/stock/handovers", {"seller_id": sid, "filial_id": 1, "date": d0(),
+                                            "items": [{"model_id": m["id"], "qty": 41}]}), 409, "INSUFFICIENT_STOCK")
+    assert "Teddi" in e["message"]
+    # omborchi boshqa filialga yoza olmaydi, sotuvchi berolmaydi
+    err(store.post("/stock/handovers", {"seller_id": sid, "filial_id": 2, "date": d0(),
+                                        "items": [{"model_id": m["id"], "qty": 1}]}), 403)
+    err(seller.post("/stock/handovers", {"seller_id": sid, "filial_id": 1, "date": d0(),
+                                         "items": [{"model_id": m["id"], "qty": 1}]}), 403)
+    err(a2.post("/stock/handovers", {"seller_id": sid, "filial_id": 1, "date": d0(),
+                                     "items": [{"model_id": m["id"], "qty": 1}]}), 403)
+
+    st = ok(seller.get("/seller/stock"))[0]
+    assert st["qty"] == 100 and st["mine"] == 60 and st["color"] == "Qizil"
+    ok(seller.put(f"/seller/prices/{m['id']}", {"price": "1000"}))
+    c = ok(seller.post("/clients", {"full_name": "Mijoz"}), 201)
+    s1 = ok(seller.post("/sales", {"client_id": c["id"], "date": d0(), "items": [{"model_id": m["id"], "qty": 70}]}),
+            201)
+    assert [(i["seller_id"], i["qty"]) for i in s1["items"]] == [(sid, 60), (None, 10)]
+    assert ok(store.get("/stock/held")) == [] and ok(store.get("/stock"))[0]["qty"] == 30
+    ok(seller.post(f"/sales/{s1['id']}/cancel"))
+    assert ok(store.get("/stock/held"))[0]["qty"] == 60 and ok(store.get("/stock"))[0]["qty"] == 40
+    # sotilmagani qaytariladi
+    held = ok(store.post("/stock/handovers", {"seller_id": sid, "filial_id": 1, "date": d0(), "kind": "return",
+                                              "items": [{"model_id": m["id"], "qty": 15}]}), 201)
+    assert held[0]["qty"] == 45 and ok(store.get("/stock"))[0]["qty"] == 55
+    moves = ok(store.get("/stock/moves", reason="to_seller"))["items"]
+    assert {(x["location"], x["qty_delta"], x["seller_name"]) for x in moves} == {("filial", -60, "Seller"),
+                                                                                  ("seller", 60, "Seller")}
+    # sotuv tannarxi partiyadan (FIFO) — boshliqqa ko'rinadi
+    s2 = ok(seller.post("/sales", {"client_id": c["id"], "date": d0(), "items": [{"model_id": m["id"], "qty": 5}]}),
+            201)
+    assert ok(boss.get(f"/sales/{s2['id']}"))["cost_uzs"] > 0

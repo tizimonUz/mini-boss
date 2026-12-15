@@ -37,7 +37,7 @@ from app.models import (
 from app.perms import Access
 from app.schemas import Out, PageOut, TkDateTime
 from app.services.costing import batch_costs, lot_costs
-from app.services.production import Chain, enabled_stages
+from app.services.production import Chain, enabled_stages, routed_map, worker_maps
 
 router = APIRouter(prefix="/stats", tags=["Statistika"])
 activity_router = APIRouter(tags=["Faoliyat lentasi"])
@@ -196,12 +196,15 @@ def production(per: Period = Depends(), filial_id: int | None = None, _: Access 
             brak_map.setdefault(bid, {})[stage] = _i(q)
     mids = {b.model_id for b in batches if b.model_id}
     models = {m.id: m for m in db.scalars(select(Model).where(Model.id.in_(mids)))} if mids else {}
+    routes = routed_map(db, [b.id for b in batches])
+    taken, done_by = worker_maps(db, [b.id for b in batches])
     for b in batches:
         m = models.get(b.model_id) if b.model_id else None
-        chain = Chain(enabled=enabled_stages(m), done=done_map.get(b.id, {}), brak=brak_map.get(b.id, {}))
+        chain = Chain(enabled=enabled_stages(m), done=done_map.get(b.id, {}), brak=brak_map.get(b.id, {}),
+                      routed=routes.get(b.id, {}), taken=taken.get(b.id, {}), done_by=done_by.get(b.id, {}))
         waits = chain.waits()
         for s, n in waits.items():
-            waiting_total[s] += n
+            waiting_total[s] = waiting_total.get(s, 0) + n
         open_batches.append({"batch_id": b.id, "code": b.code, "filial_id": b.filial_id, "model_id": b.model_id,
                              "model_name": m.name if m else None, "cut_qty": b.cut_qty or 0, "waiting": waits})
     return {"from": per.from_, "to": per.to, "filial_id": filial_id, "by_stage": by_stage,
