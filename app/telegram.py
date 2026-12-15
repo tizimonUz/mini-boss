@@ -30,6 +30,8 @@ from app.models import User
 from app.phone import normalize
 
 log = logging.getLogger("tikuv.telegram")
+# httpx so'rov URL ini (unda bot tokeni bor) jurnalga yozmasin.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 MONTHS = ["yanvar", "fevral", "mart", "aprel", "may", "iyun", "iyul", "avgust", "sentabr", "oktabr", "noyabr",
           "dekabr"]
