@@ -354,9 +354,12 @@ def handover(data: HandoverIn, acc: Access = Depends(access("stock")), db: Sessi
                         "yoki seller (sotuvchidagi). Filtr: filial_id, model_id, reason, from, to.")
 def stock_moves(
     pg: Page = Depends(), per: Period = Depends(), filial_id: int | None = None, model_id: int | None = None,
-    reason: str | None = None, acc: Access = Depends(access("stock")), db: Session = Depends(get_db),
+    reason: str | None = None, location: Literal["filial", "seller"] | None = None,
+    acc: Access = Depends(access("stock")), db: Session = Depends(get_db),
 ):
     stmt = select(StockMove)
+    if location:
+        stmt = stmt.where(StockMove.location == location)
     filial_id = acc.read_filial(filial_id)
     if filial_id is not None:
         stmt = stmt.where(StockMove.filial_id == filial_id)
