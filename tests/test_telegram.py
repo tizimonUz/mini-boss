@@ -37,11 +37,11 @@ def test_start_asks_for_contact():
 
 def test_boss_links_by_own_contact(links_file):
     r = run(upd(contact={"user_id": 111, "phone_number": "+998900000000"}))
-    assert "уландингиз" in r[0].text
+    assert "админ бўлиб кирдингиз" in r[0].text
     assert json.loads(links_file.read_text())  # faylga yozildi
     assert list(load_links().keys()) == [111]
     # qayta /start — ulangan deb javob
-    assert "Сиз улангансиз" in run(upd(text="/start"))[0].text
+    assert "Сиз админсиз" in run(upd(text="/start"))[0].text
 
 
 def test_foreign_contact_rejected():
@@ -51,7 +51,7 @@ def test_foreign_contact_rejected():
 
 def test_non_boss_rejected(staff):
     r = run(upd(contact={"user_id": 111, "phone_number": "998900000005"}))  # sotuvchi
-    assert "рўйхатда йўқ" in r[0].text and load_links() == {}
+    assert "Рақам тасдиқланди" in r[0].text and load_links() == {}
 
 
 def test_groups_ignored():

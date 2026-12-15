@@ -153,20 +153,20 @@ def handle_update(db: Session, update: dict) -> list[Reply]:
             return [Reply(chat_id, "<b>Фақат ўзингизнинг рақамингизни тугма орқали юборинг.</b>", CONTACT_KB)]
         user = _boss_by_phone(db, contact.get("phone_number", ""))
         if user is None:
-            return [Reply(chat_id, "<b>Бу рақам бошлиқ сифатида рўйхатда йўқ.</b>", NO_KB),
+            # Kimligini oshkor qilmaymiz: boshliq bo'lmasa ham shunchaki "tasdiqlandi".
+            return [Reply(chat_id, "✅ <b>Рақам тасдиқланди.</b>", NO_KB),
                     Reply(chat_id, OPEN_TEXT, OPEN_KB)]
         links[chat_id] = user.id
         save_links(links)
         log.info("Telegram ulandi: user=%s chat=%s", user.id, chat_id)
         hh = f"{settings.telegram_report_hour:02d}:{settings.telegram_report_minute:02d}"
-        name = html.escape(to_cyr(user.full_name))
-        return [Reply(chat_id, f"✅ <b>{name}, сиз уландингиз.</b>\n\nҲар куни соат <b>{hh}</b> да кунлик ҳисобот шу "
-                               "ерга келади.", NO_KB),
+        return [Reply(chat_id, "✅ <b>Сиз админ бўлиб кирдингиз.</b>\n\nСизга ҳисоботлар кунига бир марта "
+                               f"(соат <b>{hh}</b> да) боради.", NO_KB),
                 Reply(chat_id, OPEN_TEXT, OPEN_KB)]
 
     if chat_id in links and _active_boss(db, links[chat_id]):
         hh = f"{settings.telegram_report_hour:02d}:{settings.telegram_report_minute:02d}"
-        return [Reply(chat_id, f"<b>Сиз улангансиз.</b> Ҳар куни соат <b>{hh}</b> да ҳисобот келади."),
+        return [Reply(chat_id, f"<b>Сиз админсиз.</b> Ҳисобот кунига бир марта (соат <b>{hh}</b> да) келади."),
                 Reply(chat_id, OPEN_TEXT, OPEN_KB)]
     return [Reply(chat_id, "<b>Ассалому алайкум!</b>", CONTACT_KB),
             Reply(chat_id, OPEN_TEXT, OPEN_KB)]
