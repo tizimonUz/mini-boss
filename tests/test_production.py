@@ -205,6 +205,17 @@ def test_insufficient_message(boss):
     err(boss.post("/batches", {"filial_id": 1, "materials": [{"raw_material_id": raw2["id"], "kg": "1"}]}), 422)
 
 
+def test_batch_list_progress(boss, shop):
+    b, w, m = shop["batch"], shop["w"], shop["model"]
+    ok(work(boss, b["id"], "bichuv", 30, w["bichuv"]["id"], m["id"]), 201)
+    ok(work(boss, b["id"], "overlok", 20, w["overlok"]["id"]), 201)
+    item = ok(boss.get("/batches"))["items"][0]
+    prog = {p["stage"]: p for p in item["progress"]}
+    assert "piston" not in prog  # pistonsiz model
+    assert prog["bichuv"] == {"stage": "bichuv", "done": 30, "brak": 0, "waiting": None}
+    assert prog["overlok"]["waiting"] == 10 and prog["tikuv"]["waiting"] == 20
+
+
 def test_batch_filters(boss, shop):
     ok(boss.post("/batches", {"filial_id": 1, "materials": [{"raw_material_id": shop["raw"]["id"], "kg": "1"}]}), 201)
     assert ok(boss.get("/batches", status="open"))["total"] == 2

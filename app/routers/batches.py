@@ -40,7 +40,13 @@ from app.schemas import (
 )
 from app.services import stock
 from app.services.costing import BatchCost, batch_costs
-from app.services.production import Chain, load_chain, lock_batch, refresh_batch
+from app.services.production import (
+    Chain,
+    enabled_stages,
+    load_chain,
+    lock_batch,
+    refresh_batch,
+)
 
 router = APIRouter(tags=["Ishlab chiqarish: partiya, bosqichlar, brak"])
 
@@ -149,6 +155,18 @@ class BatchOut(Out):
     materials: list[MaterialOut] = []
     created_by: int | None
     created_at: TkDateTime
+    progress: list["StageProgress"] | None = Field(
+        None, description="Ro'yxatda: har bir yoqilgan bosqich — bajarilgan, brak, kutayotgan (8 katakli progress)")
+
+
+class StageProgress(Out):
+    stage: StageCode
+    done: int
+    brak: int
+    waiting: int | None = Field(description="Bichuv uchun null")
+
+
+BatchOut.model_rebuild()
 
 
 class StageCostOut(Out):
@@ -313,7 +331,32 @@ def list_batches(
         stmt = stmt.where(Batch.code.contains(q))
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
     rows = db.scalars(stmt.order_by(Batch.id.desc()).offset(pg.offset).limit(pg.limit)).all()
-    return PageOut(items=[batch_out(db, b) for b in rows], total=total)
+    return PageOut(items=_with_progress(db, rows), total=total)
+
+
+def _with_progress(db: Session, rows: list[Batch]) -> list[BatchOut]:
+    """Ro'yxat uchun bosqichlar holati — bitta guruhlangan so'rov bilan (N ta alohida so'rov emas)."""
+    ids = [b.id for b in rows]
+    done: dict[int, dict[str, int]] = {}
+    brak: dict[int, dict[str, int]] = {}
+    if ids:
+        for bid, st, q in db.execute(select(StageWork.batch_id, StageWork.stage, func.sum(StageWork.qty))
+                                     .where(StageWork.batch_id.in_(ids), StageWork.deleted_at.is_(None))
+                                     .group_by(StageWork.batch_id, StageWork.stage)):
+            done.setdefault(bid, {})[st] = int(q)
+        for bid, st, q in db.execute(select(StageDefect.batch_id, StageDefect.stage, func.sum(StageDefect.qty))
+                                     .where(StageDefect.batch_id.in_(ids), StageDefect.deleted_at.is_(None))
+                                     .group_by(StageDefect.batch_id, StageDefect.stage)):
+            brak.setdefault(bid, {})[st] = int(q)
+    out = []
+    for b in rows:
+        o = batch_out(db, b)
+        chain = Chain(enabled=enabled_stages(_model(db, b.model_id)), done=done.get(b.id, {}),
+                      brak=brak.get(b.id, {}))
+        o.progress = [StageProgress(stage=st, done=chain.done.get(st, 0), brak=chain.brak.get(st, 0),
+                                    waiting=None if st == "bichuv" else chain.waiting(st)) for st in chain.enabled]
+        out.append(o)
+    return out
 
 
 @router.post("/batches", response_model=BatchDetail, status_code=201, summary="Partiya ochish",
