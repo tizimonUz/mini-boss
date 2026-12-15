@@ -3,6 +3,7 @@
 * 00:10 (Toshkent) — Markaziy bankdan USD kursi; xato bo'lsa har soatda qayta urinadi.
 * 03:00 — bazaning zaxira nusxasi (mysqldump, 14 kun saqlanadi).
 * Har soat — eskirgan Idempotency-Key va refresh tokenlarni tozalash.
+* TELEGRAM_REPORT_HOUR:MINUTE (21:00) — boshliqqa Telegram orqali kunlik hisobot (token bo'lsa).
 """
 import logging
 import time
@@ -11,11 +12,12 @@ from datetime import datetime, timedelta
 from sqlalchemy import delete
 
 from app.backup import make_backup
-from app.config import TASHKENT, now
+from app.config import TASHKENT, now, settings
 from app.currency import CbuError, fetch_and_store_today
 from app.db import SessionLocal
 from app.idempotency import cleanup
 from app.models import RefreshToken
+from app.telegram import BotApi, send_daily
 
 log = logging.getLogger("tikuv.cron")
 
@@ -45,6 +47,17 @@ def housekeeping() -> None:
         log.info("Eskirgan idempotency kalitlari: %s", n)
 
 
+def daily_report() -> None:
+    if not settings.telegram_bot_token:
+        return
+    try:
+        with SessionLocal() as db:
+            n = send_daily(db, BotApi(settings.telegram_bot_token))
+        log.info("Kunlik hisobot yuborildi: %s ta", n)
+    except Exception:
+        log.exception("Kunlik hisobot yuborilmadi")
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     t = datetime.now(TASHKENT)
@@ -53,6 +66,7 @@ def main() -> None:
         rate_due = t + timedelta(hours=1)
     backup_due = _next_at(3, 0, t)
     house_due = t
+    report_due = _next_at(settings.telegram_report_hour, settings.telegram_report_minute, t)
     while True:
         t = datetime.now(TASHKENT)
         if t >= rate_due:
@@ -60,15 +74,18 @@ def main() -> None:
         if t >= backup_due:
             try:
                 log.info("Zaxira: %s", make_backup())
-            except Exception:  # noqa: BLE001
+            except Exception:
                 log.exception("Zaxira olinmadi")
             backup_due = _next_at(3, 0, t)
         if t >= house_due:
             try:
                 housekeeping()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 log.exception("Tozalash xatosi")
             house_due = t + timedelta(hours=1)
+        if t >= report_due:
+            daily_report()
+            report_due = _next_at(settings.telegram_report_hour, settings.telegram_report_minute, t)
         time.sleep(30)
 
 

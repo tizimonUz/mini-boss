@@ -1,0 +1,258 @@
+"""Telegram bot: boshliqqa kunlik hisobot.
+
+Ulanish (ID qo'lda yozilmaydi):
+1. Boshliq botda /start bosadi → bot "📱 Raqamimni yuborish" tugmasini chiqaradi.
+2. Telegram raqamni o'zi beradi (qo'lda yozib yoki birovnikini yuborib bo'lmaydi: contact.user_id == from.id).
+3. Raqam bazadagi faol boshliq loginiga (telefon kaliti) mos kelsa — chat ulanadi.
+
+Bot yengil: faqat ilovani ochish tugmasi va kunlik hisobot. Bazaga hech narsa yozmaydi (faqat o'qiydi):
+ulangan chatlar TELEGRAM_LINKS_FILE (JSON) faylida saqlanadi.
+Hisobot har kuni TELEGRAM_REPORT_HOUR:MINUTE da (Toshkent) cron orqali yuboriladi.
+Bot: `python -m app.telegram_bot` (long polling, alohida jarayon).
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import time
+from dataclasses import dataclass, field
+from datetime import date
+
+import httpx
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.config import settings, today
+from app.deps import Period
+from app.errors import AppError
+from app.models import User
+from app.phone import normalize
+
+log = logging.getLogger("tikuv.telegram")
+
+MONTHS = ["yanvar", "fevral", "mart", "aprel", "may", "iyun", "iyul", "avgust", "sentabr", "oktabr", "noyabr",
+          "dekabr"]
+WEEKDAYS = ["Dushanba", "Seshanba", "Chorshanba", "Payshanba", "Juma", "Shanba", "Yakshanba"]
+
+CONTACT_KB = {
+    "keyboard": [[{"text": "📱 Raqamimni yuborish", "request_contact": True}]],
+    "resize_keyboard": True,
+    "one_time_keyboard": True,
+}
+NO_KB = {"remove_keyboard": True}
+
+
+def _n(v: int) -> str:
+    s = f"{abs(int(v)):,}".replace(",", " ")
+    return f"-{s}" if v < 0 else s
+
+
+def _som(v: int) -> str:
+    return f"{_n(v)} so'm"
+
+
+def _day(d: date) -> str:
+    return f"{d.day}-{MONTHS[d.month - 1]} {d.year}, {WEEKDAYS[d.weekday()]}"
+
+
+def build_report(db: Session, day: date) -> str:
+    """Kunlik hisobot matni (HTML). Raqamlar /stats/overview bilan bir xil."""
+    from app.routers.stats import overview  # aylanma importdan qochish
+
+    data = overview(Period(from_=day, to=day), None, None, db)
+    t = data["totals"]
+    lines = [
+        "📊 <b>Kunlik hisobot</b>",
+        f"🗓 {_day(day)}",
+        "",
+        f"✂️ Ishlab chiqarildi: <b>{_n(t['produced_qty'])} dona</b>",
+        f"🛍 Sotildi: <b>{_n(t['sold_qty'])} dona</b> ({_n(t['sales_count'])} ta sotuv)",
+        f"💰 Tushum: <b>{_som(t['revenue_uzs'])}</b>",
+        f"🏷 Sotilgan mahsulot tannarxi: {_som(t['cost_of_goods_uzs'])}",
+        f"📈 Sof foyda: <b>{_som(t['net_profit_uzs'])}</b>",
+        "",
+        f"🧵 Xomashyo xaridi: {_som(t['raw_purchase_uzs'])}",
+        f"🧾 Xarajatlar: {_som(t['expenses_uzs'])}",
+        f"👷 Ish haqi (hisoblangan): {_som(t['wages_uzs'])}",
+        f"💵 Sodda foyda: <b>{_som(t['simple_profit_uzs'])}</b>",
+    ]
+    busy = [r for r in data["by_filial"]
+            if any(r[k] for k in ("produced_qty", "sold_qty", "revenue_uzs", "raw_purchase_uzs", "expenses_uzs",
+                                  "wages_uzs"))]
+    if busy:
+        lines += ["", "🏭 <b>Filiallar</b>"]
+        for r in busy:
+            lines.append(f"• {r['filial_name']}: {_n(r['produced_qty'])} dona ishlab chiqarildi, "
+                         f"{_n(r['sold_qty'])} dona sotildi, tushum {_som(r['revenue_uzs'])}")
+    if not any(t[k] for k in ("produced_qty", "sold_qty", "raw_purchase_uzs", "expenses_uzs", "wages_uzs")):
+        lines += ["", "Bugun hech narsa kiritilmagan."]
+    return "\n".join(lines)
+
+
+@dataclass
+class Reply:
+    chat_id: int
+    text: str
+    markup: dict | None = field(default=None)
+
+
+def _boss_by_phone(db: Session, raw: str) -> User | None:
+    try:
+        key = normalize(raw)
+    except AppError:
+        return None
+    u = db.scalar(select(User).where(User.login == key))
+    if u is None or not u.is_active or u.role != "boss":
+        return None
+    return u
+
+
+def load_links() -> dict[int, int]:
+    """chat_id -> user_id."""
+    try:
+        with open(settings.telegram_links_file, encoding="utf-8") as f:
+            return {int(k): int(v) for k, v in json.load(f).items()}
+    except FileNotFoundError:
+        return {}
+    except (ValueError, OSError):
+        log.exception("Ulanishlar fayli o'qilmadi")
+        return {}
+
+
+def save_links(links: dict[int, int]) -> None:
+    tmp = settings.telegram_links_file + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({str(k): v for k, v in links.items()}, f)
+    os.replace(tmp, settings.telegram_links_file)
+
+
+def _active_boss(db: Session, user_id: int) -> bool:
+    u = db.get(User, user_id)
+    return u is not None and u.is_active and u.role == "boss"
+
+
+def handle_update(db: Session, update: dict) -> list[Reply]:
+    """Bitta Telegram update → javoblar. Tarmoqqa chiqmaydi (test qilish oson)."""
+    msg = update.get("message")
+    if not msg or msg.get("chat", {}).get("type") != "private":
+        return []
+    chat_id = msg["chat"]["id"]
+    sender = msg.get("from") or {}
+    contact = msg.get("contact")
+    links = load_links()
+
+    if contact:
+        if contact.get("user_id") != sender.get("id"):
+            return [Reply(chat_id, "Faqat o'zingizning raqamingizni tugma orqali yuboring.", CONTACT_KB)]
+        user = _boss_by_phone(db, contact.get("phone_number", ""))
+        if user is None:
+            return [Reply(chat_id, "Bu raqam boshliq sifatida ro'yxatda yo'q. Hisobot faqat boshliqqa yuboriladi.\n\n"
+                                   "Ilovani ochish uchun pastdagi «Ochish» tugmasini bosing.", NO_KB)]
+        links[chat_id] = user.id
+        save_links(links)
+        log.info("Telegram ulandi: user=%s chat=%s", user.id, chat_id)
+        hh = f"{settings.telegram_report_hour:02d}:{settings.telegram_report_minute:02d}"
+        return [Reply(chat_id, f"✅ {user.full_name}, siz ulandingiz. Har kuni soat {hh} da kunlik hisobot shu yerga "
+                               "keladi.\n\nIlovani ochish uchun pastdagi «Ochish» tugmasini bosing.", NO_KB)]
+
+    if chat_id in links and _active_boss(db, links[chat_id]):
+        hh = f"{settings.telegram_report_hour:02d}:{settings.telegram_report_minute:02d}"
+        return [Reply(chat_id, f"Siz ulangansiz — har kuni soat {hh} da hisobot keladi.\n\n"
+                               "Ilovani ochish uchun pastdagi «Ochish» tugmasini bosing.")]
+    return [Reply(chat_id, "Assalomu alaykum! Bu Tikuv sexi boti.\n\nIlovani ochish uchun pastdagi «Ochish» "
+                           "tugmasini bosing.\n\nBoshliq bo'lsangiz, kunlik hisobot olish uchun "
+                           "«📱 Raqamimni yuborish» tugmasini bosing.", CONTACT_KB)]
+
+
+class BotApi:
+    def __init__(self, token: str):
+        self.base = f"https://api.telegram.org/bot{token}"
+        self.http = httpx.Client(timeout=httpx.Timeout(10, read=40))
+
+    def call(self, method: str, **payload) -> dict:
+        r = self.http.post(f"{self.base}/{method}", json=payload)
+        data = r.json()
+        if not data.get("ok"):
+            raise TelegramError(data.get("error_code", r.status_code), data.get("description", ""))
+        return data["result"]
+
+    def send(self, reply: Reply) -> None:
+        payload = {"chat_id": reply.chat_id, "text": reply.text, "parse_mode": "HTML",
+                   "disable_web_page_preview": True}
+        if reply.markup is not None:
+            payload["reply_markup"] = reply.markup
+        self.call("sendMessage", **payload)
+
+
+class TelegramError(Exception):
+    def __init__(self, code: int, description: str):
+        super().__init__(f"{code}: {description}")
+        self.code = code
+
+
+def send_daily(db: Session, api: BotApi, day: date | None = None) -> int:
+    """Barcha ulangan boshliqlarga hisobot. Botni bloklagan yoki endi boshliq bo'lmaganlar ro'yxatdan chiqadi."""
+    day = day or today()
+    links = load_links()
+    if not links:
+        return 0
+    text = build_report(db, day)
+    sent = 0
+    changed = False
+    for chat_id, user_id in list(links.items()):
+        if not _active_boss(db, user_id):
+            del links[chat_id]
+            changed = True
+            continue
+        try:
+            api.send(Reply(chat_id, text))
+            sent += 1
+        except TelegramError as e:
+            log.warning("Hisobot yuborilmadi chat=%s: %s", chat_id, e)
+            if e.code == 403:  # bot bloklangan
+                del links[chat_id]
+                changed = True
+        except httpx.HTTPError as e:
+            log.warning("Hisobot yuborilmadi chat=%s: %s", chat_id, e)
+    if changed:
+        save_links(links)
+    return sent
+
+
+def run_bot() -> None:
+    from app.db import SessionLocal
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if not settings.telegram_bot_token:
+        log.error("TELEGRAM_BOT_TOKEN berilmagan — bot ishlamaydi")
+        return
+    api = BotApi(settings.telegram_bot_token)
+    api.call("deleteMyCommands")
+    offset = 0
+    last_reply: dict[int, float] = {}
+    log.info("Bot ishga tushdi")
+    while True:
+        try:
+            updates = api.call("getUpdates", offset=offset, timeout=30, allowed_updates=["message"])
+        except (httpx.HTTPError, TelegramError, ValueError) as e:
+            log.warning("getUpdates: %s", e)
+            time.sleep(5)
+            continue
+        for u in updates:
+            offset = u["update_id"] + 1
+            chat = (u.get("message") or {}).get("chat", {}).get("id")
+            # Spamdan himoya: bitta chatga 2 soniyada bir martadan ko'p javob yo'q.
+            if chat is not None and time.monotonic() - last_reply.get(chat, 0) < 2:
+                continue
+            try:
+                with SessionLocal() as db:
+                    replies = handle_update(db, u)
+                for r in replies:
+                    api.send(r)
+                if chat is not None and replies:
+                    last_reply[chat] = time.monotonic()
+            except Exception:
+                log.exception("Update qayta ishlanmadi")
+        if len(last_reply) > 5000:
+            last_reply.clear()

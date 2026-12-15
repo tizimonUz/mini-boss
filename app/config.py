@@ -41,6 +41,13 @@ class Settings(BaseSettings):
     backup_keep_days: int = 14
     mysqldump_path: str = "mysqldump"
 
+    # Telegram bot (kunlik hisobot boshliqqa). Bo'sh bo'lsa bot ishlamaydi.
+    telegram_bot_token: str = ""
+    telegram_report_hour: int = 21
+    telegram_report_minute: int = 0
+    # Ulangan boshliq chatlari (bazaga emas, shu faylga yoziladi).
+    telegram_links_file: str = "telegram_links.json"
+
     @property
     def db_url(self) -> str:
         return (
