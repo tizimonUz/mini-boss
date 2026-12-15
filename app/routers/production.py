@@ -1,6 +1,7 @@
 """Ishlab chiqarish — hodim orqali: Bo'limlar → bo'lim hodimlari → hodimga ish berish / bajarildi.
 
-Har bir bo'limda hodim bo'yicha bugungi jadval: Berildi / Jarayonda / Bajarildi.
+Har bir bo'limda hodim bo'yicha jadval: Berildi (hodimda, hali boshlamagan) / Jarayonda / Bajarildi (bugun).
+Ish yo'li: Ish berish (give) → Jarayonga o'tkazish (start) → Bajarildi (done, keyingi bo'lim tanlanadi).
 - Bichuvchiga: mato + kg + model beriladi (POST /batches, worker_id bilan) — partiya ochiladi. Bichib bo'lgach
   POST /batches/{id}/stage-works (bichuv, next_stage).
 - Boshqa bo'limlarda: modelning o'zi tanlanadi. Berilgan son shu filialdagi shu modelning ochiq ishlariga (eng
@@ -42,7 +43,9 @@ from app.services.production import (
     enabled_stages,
     lock_batch,
     refresh_batch,
+    ensure_takes,
     routed_map,
+    started_map,
     worker_maps,
 )
 
@@ -54,8 +57,9 @@ class StageSummary(Out):
     stage: StageCode
     name: str
     workers: int = Field(description="Shu bo'limdagi faol hodimlar")
-    waiting: int = Field(description="Kutmoqda: bo'limga berilgan, hali hech kimga berilmagan")
-    in_process: int = Field(description="Jarayonda: hodimlarda")
+    waiting: int = Field(description="Kutmoqda: bo'limga kelgan, hali hech kimga berilmagan")
+    given: int = Field(0, description="Hodimlarga berilgan, hali jarayonga o'tkazilmagan")
+    in_process: int = Field(description="Jarayonda: hodimlar ishlayapti")
     done_today: int = Field(description="Bugun bajarilgan")
 
 
@@ -74,16 +78,18 @@ class CutJob(Out):
     color: str | None = None
     kg: KgOut
     cut_qty: int = Field(description="Shu ishdan hozircha bichilgan dona")
+    started: bool = Field(False, description="Jarayonga o'tkazilganmi")
 
 
 class WorkerRow(Out):
     worker_id: int
     full_name: str
     filial_id: int
-    given: int = Field(description="Bugun berildi (bichuvda — berilgan ishlar soni)")
+    given: int = Field(description="Hodimda, hali jarayonga o'tkazilmagan (bichuvda — boshlanmagan ishlar soni)")
     given_kg: KgOut | None = Field(None, description="Bichuvda: bugun berilgan mato, kg")
-    in_process: int = Field(description="Hozir jarayonda (bichuvda — bichilmagan ishlar soni)")
+    in_process: int = Field(description="Hozir jarayonda (bichuvda — boshlangan, bichilmagan ishlar soni)")
     done: int = Field(description="Bugun bajarildi, dona")
+    given_by_model: list[ModelQty] = []
     in_process_by_model: list[ModelQty] = []
     cut_jobs: list[CutJob] = Field(default_factory=list, description="Bichuvda: hodimdagi ochiq ishlar")
 
@@ -93,6 +99,15 @@ class GiveIn(In):
     worker_id: int
     model_id: int
     qty: Qty
+    date: date
+
+
+class StartIn(In):
+    stage: StageCode
+    worker_id: int
+    model_id: int | None = Field(None, description="Bichuvdan boshqa bo'limlarda")
+    qty: Qty | None = Field(None, description="Bichuvdan boshqa bo'limlarda")
+    batch_id: int | None = Field(None, description="Bichuvda: qaysi ish")
     date: date
 
 
@@ -136,11 +151,12 @@ def _chains(db: Session, batches: list[Batch]) -> dict[int, Chain]:
         brak.setdefault(bid, {})[st] = int(q)
     routes = routed_map(db, ids)
     taken, done_by = worker_maps(db, ids)
+    started = started_map(db, ids)
     mids = {b.model_id for b in batches if b.model_id}
     models = {m.id: m for m in db.scalars(select(Model).where(Model.id.in_(mids)))} if mids else {}
     return {b.id: Chain(enabled=enabled_stages(models.get(b.model_id)), done=done.get(b.id, {}),
                         brak=brak.get(b.id, {}), routed=routes.get(b.id, {}), taken=taken.get(b.id, {}),
-                        done_by=done_by.get(b.id, {})) for b in batches}
+                        done_by=done_by.get(b.id, {}), started=started.get(b.id, {})) for b in batches}
 
 
 def _model_names(db: Session, ids: set[int]) -> dict[int, tuple[str, str | None]]:
@@ -173,6 +189,7 @@ def stages(filial_id: int | None = None, day: date | None = Query(None, alias="d
     batches = _open_batches(db, filial_id)
     chains = _chains(db, batches)
     wait = {s: 0 for s in STAGES}
+    given = {s: 0 for s in STAGES}
     inproc = {s: 0 for s in STAGES}
     for b in batches:
         c = chains[b.id]
@@ -180,9 +197,13 @@ def stages(filial_id: int | None = None, day: date | None = Query(None, alias="d
             if s == "bichuv":
                 continue
             wait[s] += max(c.waiting(s), 0)
-            inproc[s] += c.in_process(s)
+            given[s] += sum(c.given_by(s).values())
+            inproc[s] += sum(c.working_by(s).values())
         if not c.cut:
-            inproc["bichuv"] += 1
+            if b.started_on is None:
+                given["bichuv"] += 1
+            else:
+                inproc["bichuv"] += 1
     wq = select(Worker.position, func.count()).where(Worker.is_active.is_(True))
     dq = (select(StageWork.stage, func.sum(StageWork.qty)).join(Batch, Batch.id == StageWork.batch_id)
           .where(StageWork.deleted_at.is_(None), Batch.deleted_at.is_(None), StageWork.date == day))
@@ -192,7 +213,7 @@ def stages(filial_id: int | None = None, day: date | None = Query(None, alias="d
     workers = dict(db.execute(wq.group_by(Worker.position)).all())
     done = {s: int(q) for s, q in db.execute(dq.group_by(StageWork.stage))}
     return [StageSummary(stage=s, name=STAGE_NAMES[s], workers=workers.get(s, 0), waiting=wait[s],
-                         in_process=inproc[s], done_today=done.get(s, 0)) for s in STAGES]
+                         given=given[s], in_process=inproc[s], done_today=done.get(s, 0)) for s in STAGES]
 
 
 @router.get("/production/stages/{stage}/waiting", response_model=list[ModelQty],
@@ -240,7 +261,7 @@ def stage_workers(stage: StageCode, filial_id: int | None = None, day: date | No
                            .where(Batch.worker_id.in_(wids), Batch.deleted_at.is_(None),
                                   func.date(Batch.created_at) == day).group_by(Batch.worker_id)).all()
         for wid, n, kg in given:
-            rows[wid].given, rows[wid].given_kg = int(n), kg
+            rows[wid].given_kg = kg
         jobs = list(db.scalars(select(Batch).where(Batch.worker_id.in_(wids), Batch.deleted_at.is_(None),
                                                    Batch.status == "open").order_by(Batch.id)))
         names = _model_names(db, {b.model_id for b in jobs if b.model_id})
@@ -251,34 +272,42 @@ def stage_workers(stage: StageCode, filial_id: int | None = None, day: date | No
                 continue  # bichib bo'lingan va keyingi bo'limlarga o'tgan — bichuvchida emas
             n, c = names.get(b.model_id, (None, None)) if b.model_id else (None, None)
             rows[b.worker_id].cut_jobs.append(CutJob(batch_id=b.id, code=b.code, model_id=b.model_id, model_name=n,
-                                                     color=c, kg=sum((m.kg for m in b.materials), 0), cut_qty=cut))
+                                                     color=c, kg=sum((m.kg for m in b.materials), 0), cut_qty=cut,
+                                                     started=b.started_on is not None or cut > 0))
             if not cut:
-                rows[b.worker_id].in_process += 1
+                if b.started_on is None:
+                    rows[b.worker_id].given += 1
+                else:
+                    rows[b.worker_id].in_process += 1
         return list(rows.values())
-    given = db.execute(select(StageTake.worker_id, func.sum(StageTake.qty))
-                       .where(StageTake.worker_id.in_(wids), StageTake.stage == stage, StageTake.date == day,
-                              StageTake.deleted_at.is_(None)).group_by(StageTake.worker_id)).all()
-    for wid, q in given:
-        rows[wid].given = int(q)
     batches = _open_batches(db, filial_id)
     chains = _chains(db, batches)
-    per: dict[int, dict[int, int]] = {}
+    gper: dict[int, dict[int, int]] = {}
+    wper: dict[int, dict[int, int]] = {}
     for b in batches:
-        for wid, q in chains[b.id].in_process_by(stage).items():
-            if wid in rows:
-                per.setdefault(wid, {})
-                per[wid][b.model_id] = per[wid].get(b.model_id, 0) + q
-    names = _model_names(db, {m for d in per.values() for m in d})
-    for wid, d in per.items():
+        c = chains[b.id]
+        for per, src in ((gper, c.given_by(stage)), (wper, c.working_by(stage))):
+            for wid, q in src.items():
+                if wid in rows:
+                    d = per.setdefault(wid, {})
+                    d[b.model_id] = d.get(b.model_id, 0) + q
+    names = _model_names(db, {m for per in (gper, wper) for d in per.values() for m in d})
+
+    def models(d: dict[int, int]) -> list[ModelQty]:
+        return [ModelQty(model_id=m, model_name=names[m][0], color=names[m][1], qty=q) for m, q in d.items()]
+
+    for wid, d in gper.items():
+        rows[wid].given = sum(d.values())
+        rows[wid].given_by_model = models(d)
+    for wid, d in wper.items():
         rows[wid].in_process = sum(d.values())
-        rows[wid].in_process_by_model = [ModelQty(model_id=m, model_name=names[m][0], color=names[m][1], qty=q)
-                                         for m, q in d.items()]
+        rows[wid].in_process_by_model = models(d)
     return list(rows.values())
 
 
 # ---------- amallar ----------
 @router.post("/production/give", response_model=ResultOut, status_code=201,
-             summary="Hodimga ish berish (model + dona) — jarayonga o'tkazish",
+             summary="Hodimga ish berish (model + dona) — «Berildi»",
              description="Shu filialdagi shu modelning ochiq ishlaridan (eng eskisidan) kutayotgan ish beriladi. "
                          "Yetmasa — 409 STAGE_QTY_EXCEEDED. Bichuvda emas (bichuvchiga POST /batches worker_id bilan).")
 def give(data: GiveIn, acc: Access = Depends(access("batches")), db: Session = Depends(get_db)):
@@ -301,6 +330,58 @@ def give(data: GiveIn, acc: Access = Depends(access("batches")), db: Session = D
         if q <= 0:
             continue
         t = StageTake(batch_id=b.id, stage=data.stage, worker_id=w.id, qty=q, date=data.date, created_by=acc.user.id)
+        db.add(t)
+        db.flush()
+        audit.log(db, acc.user, "create", "stage_take", t.id,
+                  f"Ish berildi: {STAGE_NAMES[t.stage]} — {w.full_name}, {q} dona ({b.code})",
+                  after=audit.snap(t), filial_id=b.filial_id)
+        touched.append(b)
+        left -= q
+        if left == 0:
+            break
+    db.commit()
+    return ResultOut(batches=[batch_detail(db, b, show_cost=acc.user.role == "boss") for b in touched])
+
+
+@router.post("/production/start", response_model=ResultOut, status_code=201,
+             summary="Hodimga berilgan ishni jarayonga o'tkazish",
+             description="Bichuvda: batch_id (ish). Boshqa bo'limlarda: model_id + qty — hodimga berilgan, hali "
+                         "boshlanmagan ishdan (eng eski ishdan) olinadi. Yetmasa — 409 STAGE_QTY_EXCEEDED.")
+def start(data: StartIn, acc: Access = Depends(access("batches")), db: Session = Depends(get_db)):
+    not_future(data.date)
+    w = _worker(db, acc, data.worker_id, data.stage)
+    if data.stage == "bichuv":
+        if data.batch_id is None:
+            raise validation("Qaysi ish ekanini tanlang", {"field": "batch_id"})
+        b = lock_batch(db, data.batch_id)
+        if b.worker_id != w.id:
+            raise validation(f"Bu ish {w.full_name}ga berilmagan", {"field": "batch_id"})
+        if b.started_on is None:
+            b.started_on = data.date
+            audit.log(db, acc.user, "update", "batch", b.id, f"Bichuv jarayonga: {w.full_name} ({b.code})",
+                      filial_id=b.filial_id)
+        db.commit()
+        return ResultOut(batches=[batch_detail(db, b, show_cost=acc.user.role == "boss")])
+    if data.model_id is None or data.qty is None:
+        raise validation("Model va sonni kiriting", {"field": "model_id" if data.model_id is None else "qty"})
+    batches = _lock_all(db, _open_batches(db, w.filial_id, data.model_id))
+    chains = _chains(db, batches)
+    pend = {b.id: chains[b.id].given_by(data.stage).get(w.id, 0) for b in batches}
+    avail = sum(pend.values())
+    if data.qty > avail:
+        raise conflict("STAGE_QTY_EXCEEDED", f"{w.full_name}da bu modeldan {avail} ta berilgan (boshlanmagan), "
+                       f"{data.qty} ta kiritildi", {"stage": data.stage, "available": avail, "requested": data.qty})
+    left, touched = data.qty, []
+    for b in batches:
+        q = min(left, pend[b.id])
+        if q <= 0:
+            continue
+        c = chains[b.id]
+        # boshlangan soni bajarilgandan kam bo'lsa (eski yozuvlar) — avval tenglashtiriladi
+        s = c.started.get(data.stage, {}).get(w.id, 0)
+        d = c.done_by.get(data.stage, {}).get(w.id, 0)
+        t = StageTake(batch_id=b.id, stage=data.stage, worker_id=w.id, qty=q + max(d - s, 0), date=data.date,
+                      kind="start", created_by=acc.user.id)
         db.add(t)
         db.flush()
         audit.log(db, acc.user, "create", "stage_take", t.id,
@@ -352,6 +433,7 @@ def done(data: DoneIn, acc: Access = Depends(access("batches")), db: Session = D
             continue
         c = chains[b.id]
         nxt = _check_next(c, data.stage, data.next_stage)
+        ensure_takes(db, acc.user, c, b, data.stage, w.id, q, data.date)
         sw = StageWork(batch_id=b.id, stage=data.stage, next_stage=nxt, worker_id=w.id, qty=q, rate_uzs=rate,
                        amount_uzs=rate * q, date=data.date, created_by=acc.user.id)
         db.add(sw)

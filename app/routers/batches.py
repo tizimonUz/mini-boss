@@ -48,6 +48,8 @@ from app.services.production import (
     lock_batch,
     refresh_batch,
     routed_map,
+    ensure_takes,
+    release_takes,
     worker_maps,
 )
 
@@ -216,6 +218,7 @@ class CostOut(Out):
 class TakeOut(Out):
     id: int
     batch_id: int
+    kind: str = Field("give", description="give — hodimga berildi, start — jarayonga o'tkazildi")
     stage: StageCode
     worker_id: int
     worker_name: str | None = None
@@ -634,6 +637,7 @@ def add_stage_works(batch_id: int, data: StageWorksIn, acc: Access = Depends(acc
         for sw in created:
             stock.move(db, acc.user, "filial", b.filial_id, m.id, sw.qty, "production", sw.id, sw.date)
     for sw in created:
+        ensure_takes(db, acc.user, chain, b, sw.stage, sw.worker_id, sw.qty, sw.date)
         chain.add(sw.stage, sw.qty, nxt, sw.worker_id)
     chain.check()
     refresh_batch(b, chain)
@@ -703,7 +707,9 @@ def patch_stage_work(work_id: int, data: StageWorkPatch, acc: Access = Depends(a
     if "worker_id" in fields and fields["worker_id"] != sw.worker_id:
         _check_worker(db, fields["worker_id"], b.filial_id, need_active=False)
         _unroute(chain, sw, sw.qty)
+        release_takes(db, acc.user, chain, b, sw.stage, sw.worker_id, sw.qty, sw.date)
         sw.worker_id = fields["worker_id"]
+        ensure_takes(db, acc.user, chain, b, sw.stage, sw.worker_id, sw.qty, sw.date)
         chain.add(sw.stage, sw.qty, sw.next_stage, sw.worker_id)
         chain.check()
     if "date" in fields:
@@ -718,6 +724,11 @@ def patch_stage_work(work_id: int, data: StageWorkPatch, acc: Access = Depends(a
     if "qty" in fields and fields["qty"] != sw.qty:
         delta = fields["qty"] - sw.qty
         _unroute(chain, sw, sw.qty)
+        if delta < 0:
+            release_takes(db, acc.user, chain, b, sw.stage, sw.worker_id, -delta, sw.date)
+            ensure_takes(db, acc.user, chain, b, sw.stage, sw.worker_id, fields["qty"], sw.date)
+        else:
+            ensure_takes(db, acc.user, chain, b, sw.stage, sw.worker_id, fields["qty"], sw.date)
         chain.add(sw.stage, fields["qty"], sw.next_stage, sw.worker_id)
         chain.check()
         if sw.stage == "upakovka" and m is not None:
@@ -743,6 +754,7 @@ def delete_stage_work(work_id: int, acc: Access = Depends(access("batches")), db
     m = _model(db, b.model_id)
     chain = load_chain(db, b, m)
     _unroute(chain, sw, sw.qty)
+    release_takes(db, acc.user, chain, b, sw.stage, sw.worker_id, sw.qty, sw.date)
     chain.check()
     if sw.stage == "upakovka" and m is not None:
         _check_batch_unsold(db, b, sw.qty)

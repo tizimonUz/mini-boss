@@ -393,8 +393,15 @@ def test_worker_centric_flow(boss, shop):
                                "materials": [{"raw_material_id": raw["id"], "kg": "1"}]}), 422)
     row = ok(boss.get("/production/stages/bichuv/workers", filial_id=1))
     me = next(r for r in row if r["worker_id"] == cutter)
-    assert (me["given"], me["given_kg"], me["in_process"], me["done"]) == (1, "20.000", 1, 0)
+    assert (me["given"], me["given_kg"], me["in_process"], me["done"]) == (1, "20.000", 0, 0)
     assert me["cut_jobs"][0]["batch_id"] == b["id"] and me["cut_jobs"][0]["model_name"] == "Futbolka"
+    assert me["cut_jobs"][0]["started"] is False
+    ok(boss.post("/production/start", {"stage": "bichuv", "worker_id": cutter, "batch_id": b["id"], "date": d0()}),
+       201)
+    me = next(r for r in ok(boss.get("/production/stages/bichuv/workers", filial_id=1)) if r["worker_id"] == cutter)
+    assert (me["given"], me["in_process"]) == (0, 1) and me["cut_jobs"][0]["started"] is True
+    st = {s["stage"]: s for s in ok(boss.get("/production/stages", filial_id=1))}
+    assert (st["bichuv"]["given"], st["bichuv"]["in_process"]) == (0, 1)
     ok(route(boss, b["id"], "bichuv", 80, cutter, "overlok"), 201)
     me = next(r for r in ok(boss.get("/production/stages/bichuv/workers", filial_id=1)) if r["worker_id"] == cutter)
     assert (me["in_process"], me["done"]) == (0, 80)
@@ -412,14 +419,29 @@ def test_worker_centric_flow(boss, shop):
     err(boss.post("/production/give", {"stage": "overlok", "worker_id": w["tikuv"]["id"], "model_id": m["id"],
                                        "qty": 1, "date": d0()}), 422)
     me = next(r for r in ok(boss.get("/production/stages/overlok/workers", filial_id=1)) if r["worker_id"] == ov)
-    assert (me["given"], me["in_process"], me["done"]) == (100, 100, 0)
-    assert me["in_process_by_model"][0]["qty"] == 100
+    assert (me["given"], me["in_process"], me["done"]) == (100, 0, 0)
+    assert me["given_by_model"][0]["qty"] == 100
+    # berilgan ishni jarayonga o'tkazish
+    ok(boss.post("/production/start", {"stage": "overlok", "worker_id": ov, "model_id": m["id"], "qty": 60,
+                                       "date": d0()}), 201)
+    err(boss.post("/production/start", {"stage": "overlok", "worker_id": ov, "model_id": m["id"], "qty": 41,
+                                        "date": d0()}), 409, "STAGE_QTY_EXCEEDED")
+    me = next(r for r in ok(boss.get("/production/stages/overlok/workers", filial_id=1)) if r["worker_id"] == ov)
+    assert (me["given"], me["in_process"], me["done"]) == (40, 60, 0)
+    assert me["in_process_by_model"][0]["qty"] == 60
+    # bajarildi: avval jarayondagidan (60), keyin berilgandan (30)
     ok(boss.post("/production/done", {"stage": "overlok", "worker_id": ov, "model_id": m["id"], "qty": 90,
                                       "date": d0(), "next_stage": "chistka"}), 201)
     me = next(r for r in ok(boss.get("/production/stages/overlok/workers", filial_id=1)) if r["worker_id"] == ov)
-    assert (me["given"], me["in_process"], me["done"]) == (100, 10, 90)
+    assert (me["given"], me["in_process"], me["done"]) == (10, 0, 90)
     st = {s["stage"]: s for s in ok(boss.get("/production/stages", filial_id=1))}
-    assert st["overlok"]["waiting"] == 10 and st["overlok"]["in_process"] == 10 and st["overlok"]["done_today"] == 90
+    assert (st["overlok"]["waiting"], st["overlok"]["given"], st["overlok"]["in_process"]) == (10, 10, 0)
+    assert st["overlok"]["done_today"] == 90
+    # yana 5 tasini jarayonga — keyin 5 berilgan, 5 jarayonda
+    ok(boss.post("/production/start", {"stage": "overlok", "worker_id": ov, "model_id": m["id"], "qty": 5,
+                                       "date": d0()}), 201)
+    me = next(r for r in ok(boss.get("/production/stages/overlok/workers", filial_id=1)) if r["worker_id"] == ov)
+    assert (me["given"], me["in_process"]) == (5, 5)
     assert st["chistka"]["waiting"] == 90 and st["tikuv"]["waiting"] == 0
     # 10 jarayonda + 10 kutmoqda = 20 dan oshmaydi
     err(boss.post("/production/done", {"stage": "overlok", "worker_id": ov, "model_id": m["id"], "qty": 21,
@@ -430,3 +452,23 @@ def test_worker_centric_flow(boss, shop):
     ok(boss.post("/production/done", {"stage": "upakovka", "worker_id": up, "model_id": m["id"], "qty": 90,
                                       "date": d0()}), 201)
     assert ok(boss.get("/stock", filial_id=1))[0]["qty"] == 90
+
+
+def test_done_without_give_then_give(boss, shop):
+    """To'g'ridan-to'g'ri «Bajarildi» (berilmasdan) — keyin berilgan ish hodimda to'g'ri ko'rinadi."""
+    w, m = shop["w"], shop["model"]
+    b = shop["batch"]
+    ok(route(boss, b["id"], "bichuv", 50, w["bichuv"]["id"], "overlok", m["id"]), 201)
+    ov = w["overlok"]["id"]
+    ok(boss.post("/production/done", {"stage": "overlok", "worker_id": ov, "model_id": m["id"], "qty": 20,
+                                      "date": d0(), "next_stage": "chistka"}), 201)
+    ok(boss.post("/production/give", {"stage": "overlok", "worker_id": ov, "model_id": m["id"], "qty": 10,
+                                      "date": d0()}), 201)
+    me = next(r for r in ok(boss.get("/production/stages/overlok/workers", filial_id=1)) if r["worker_id"] == ov)
+    assert (me["given"], me["in_process"], me["done"]) == (10, 0, 20)
+    ok(boss.post("/production/start", {"stage": "overlok", "worker_id": ov, "model_id": m["id"], "qty": 10,
+                                       "date": d0()}), 201)
+    me = next(r for r in ok(boss.get("/production/stages/overlok/workers", filial_id=1)) if r["worker_id"] == ov)
+    assert (me["given"], me["in_process"]) == (0, 10)
+    st = {s["stage"]: s for s in ok(boss.get("/production/stages", filial_id=1))}
+    assert st["overlok"]["waiting"] == 20

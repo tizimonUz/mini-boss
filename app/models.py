@@ -162,6 +162,8 @@ class Batch(Base, Business):
     model_id: Mapped[int | None] = mapped_column(ForeignKey("models.id"), index=True)
     # Mato berilgan bichuvchi (hodim orqali ish berishda). NULL — eski yozuv.
     worker_id: Mapped[int | None] = mapped_column(ForeignKey("workers.id"), index=True)
+    # Bichuvchi ishni jarayonga o'tkazgan sana (NULL — hali berilgan holatda).
+    started_on: Mapped[date | None] = mapped_column(Date)
     cut_qty: Mapped[int | None] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(10), default="open", nullable=False)
     note: Mapped[str | None] = mapped_column(String(500))
@@ -192,8 +194,8 @@ class StageWork(Base, Business):
 
 
 class StageTake(Base, Business):
-    """Jarayonga o'tkazish: hodim bo'limdagi kutayotgan ishdan qty donasini oldi (hali bajarilmagan).
-    Hodimning jarayondagi soni = olgan − shu bo'limda bajargan (0 dan kam emas)."""
+    """Hodimga ish: kind='give' — hodimga berildi (bo'limdagi kutayotgandan oldi), kind='start' — hodim berilgan
+    ishni jarayonga o'tkazdi. Hodimdagi ish = berilgan − bajargan; shundan jarayonda = boshlagan − bajargan."""
     __tablename__ = "stage_takes"
     __table_args__ = (Index("ix_stage_takes_batch_stage", "batch_id", "stage"),)
     batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id"), nullable=False)
@@ -201,6 +203,7 @@ class StageTake(Base, Business):
     worker_id: Mapped[int] = mapped_column(ForeignKey("workers.id"), nullable=False)
     qty: Mapped[int] = mapped_column(Integer, nullable=False)
     date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(10), default="give", server_default="give", nullable=False)
 
 
 class StageDefect(Base, Business):
